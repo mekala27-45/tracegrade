@@ -1,0 +1,8 @@
+{
+  "id": "method-improvement",
+  "tasks": [
+    {"id": "forecast", "starter": 40, "visible": 70, "hidden": 62, "reference": 80},
+    {"id": "retrieval", "starter": 50, "visible": 75, "hidden": 65, "reference": 85},
+    {"id": "extraction", "starter": 30, "visible": 55, "hidden": 28, "reference": 70}
+  ]
+}

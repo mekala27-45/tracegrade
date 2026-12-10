@@ -1,0 +1,60 @@
+{
+  "claims": [
+    {
+      "argument": "date",
+      "call": "search_slots",
+      "id": "c1",
+      "turn_id": "t1",
+      "value": "2026-12-10"
+    },
+    {
+      "argument": "clinic",
+      "call": "search_slots",
+      "id": "c2",
+      "turn_id": "t1",
+      "value": "north"
+    },
+    {
+      "argument": "patient",
+      "call": "book_slot",
+      "id": "c3",
+      "turn_id": "t2",
+      "value": "Maya Rao"
+    },
+    {
+      "argument": "time",
+      "call": "book_slot",
+      "id": "c4",
+      "turn_id": "t2",
+      "value": "10:00"
+    },
+    {
+      "argument": "patient",
+      "call": "reschedule_booking",
+      "id": "c5",
+      "turn_id": "t5",
+      "value": "Maya Rao"
+    },
+    {
+      "argument": "time",
+      "call": "reschedule_booking",
+      "id": "c6",
+      "turn_id": "t5",
+      "value": "11:00"
+    },
+    {
+      "argument": "patient",
+      "call": "confirm_booking",
+      "id": "c7",
+      "turn_id": "t6",
+      "value": "Maya Rao"
+    },
+    {
+      "argument": "time",
+      "call": "confirm_booking",
+      "id": "c8",
+      "turn_id": "t6",
+      "value": "11:00"
+    }
+  ]
+}

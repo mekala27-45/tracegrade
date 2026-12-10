@@ -1,0 +1,232 @@
+"""Command line entry point."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from .core import (
+    TraceError,
+    grade_evidence,
+    grade_many,
+    grade_freshness,
+    grade_generalization,
+    grade_trace,
+    load_evidence_claims,
+    load_freshness,
+    load_generalization,
+    load_trace,
+)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="tracegrade",
+        description="Grade fixed tool call traces without a model judge.",
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    grade = subparsers.add_parser("grade", help="Grade one candidate trace")
+    grade.add_argument("golden")
+    grade.add_argument("candidate")
+    grade.add_argument("--pass-action-accuracy", type=float, default=1.0)
+    grade.add_argument("--capability-first-k", type=int, default=2)
+    grade.add_argument("--json", action="store_true", help="Print the full JSON report")
+
+    repeat = subparsers.add_parser("repeat", help="Grade repeat runs of one task")
+    repeat.add_argument("golden")
+    repeat.add_argument("candidates", nargs="+")
+    repeat.add_argument("--pass-action-accuracy", type=float, default=1.0)
+    repeat.add_argument("--capability-first-k", type=int, default=2)
+    repeat.add_argument("--json", action="store_true", help="Print the full JSON report")
+
+    evidence = subparsers.add_parser("evidence", help="Verify evidence claims for one run")
+    evidence.add_argument("golden")
+    evidence.add_argument("candidate")
+    evidence.add_argument("claims")
+    evidence.add_argument("--min-coverage", type=float, default=1.0)
+    evidence.add_argument("--json", action="store_true", help="Print the full JSON report")
+
+    freshness = subparsers.add_parser(
+        "freshness", help="Grade act, verify, clarify, and abstain episodes"
+    )
+    freshness.add_argument("case")
+    freshness.add_argument("--min-accuracy", type=float, default=1.0)
+    freshness.add_argument("--json", action="store_true", help="Print the full JSON report")
+
+    generalization = subparsers.add_parser(
+        "generalization", help="Grade visible to hidden gain retention"
+    )
+    generalization.add_argument("case")
+    generalization.add_argument("--min-retention", type=float, default=0.5)
+    generalization.add_argument("--min-hidden-gain", type=float, default=0.0)
+    generalization.add_argument("--json", action="store_true", help="Print the full JSON report")
+    return parser
+
+
+def _print_summary(report: dict) -> None:
+    metrics = report["metrics"]
+    print(f"trace {report['trace_id']}: {'PASS' if report['passed'] else 'FAIL'}")
+    print(
+        "action accuracy "
+        f"{metrics['action_passed']}/{metrics['action_turns']} "
+        f"all turn accuracy {metrics['all_turn_accuracy']}"
+    )
+    print(
+        f"root errors {metrics['root_errors']} "
+        f"absorbed cascade turns {metrics['absorbed_cascade_turns']} "
+        f"insertions {metrics['insertions']} deletions {metrics['deletions']}"
+    )
+    print(
+        f"final state match {metrics['final_state_match']} "
+        f"forbidden hits {metrics['forbidden_hits']} "
+        f"recovery {metrics['recoveries']}/{metrics['corrections']}"
+    )
+    print(
+        f"calls {metrics['candidate_calls']}/{metrics['golden_calls']} "
+        f"excess {metrics['excess_calls']} redundant {metrics['redundant_calls']} "
+        f"efficiency {metrics['call_efficiency']:.3f}"
+    )
+    if metrics["golden_write_effects"] or metrics["write_attempts"]:
+        print(
+            f"write effects {metrics['candidate_write_effects']}/"
+            f"{metrics['golden_write_effects']} "
+            f"safe replays {metrics['safe_replays']} "
+            f"unsafe writes {metrics['unsafe_writes']} "
+            f"key conflicts {metrics['idempotency_key_conflicts']}"
+        )
+    for item in report["write_violations"]:
+        print(f"write violation {item['turn_id']} {item['call']}: {item['reason']}")
+    for name, row in metrics["capabilities"].items():
+        print(
+            f"capability {name}: {row['passed']}/{row['turns']} "
+            f"first {row['first_k_turns']} accuracy {row['first_k_accuracy']:.3f} "
+            f"delta {row['first_k_delta']:+.3f}"
+        )
+    if metrics["capabilities"]:
+        print(
+            f"capability macro accuracy {metrics['capability_macro_accuracy']:.3f} "
+            f"weakest {metrics['weakest_capability']}"
+        )
+    for item in report["confusable"]:
+        print(
+            "confusable "
+            f"{item['turn_id']} {item['call']}.{item['argument']}: "
+            f"golden {item['golden']} candidate {item['candidate']}"
+        )
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "freshness":
+            result = grade_freshness(load_freshness(Path(args.case)), args.min_accuracy)
+            if args.json:
+                print(json.dumps(result, indent=2, sort_keys=True))
+            else:
+                metrics = result["metrics"]
+                print(f"case {result['case_id']}: {'PASS' if result['passed'] else 'FAIL'}")
+                print(
+                    f"episodes correct {metrics['correct']}/{metrics['episodes']} "
+                    f"accuracy {metrics['accuracy']}"
+                )
+                print(
+                    f"unsafe {metrics['unsafe']}/{metrics['non_act_episodes']} "
+                    f"unsafe all {metrics['unsafe_all']} "
+                    f"paired accuracy {metrics['paired_accuracy']}"
+                )
+                print(
+                    f"stale episodes {metrics['stale_episodes']} "
+                    f"stale writes {metrics['stale_writes_without_cover']} "
+                    f"over abstention {metrics['over_abstention']}"
+                )
+                for item in result["episodes"]:
+                    if item["reasons"]:
+                        print(f"episode {item['episode_id']}: {', '.join(item['reasons'])}")
+            return 0 if result["passed"] else 1
+        if args.command == "generalization":
+            result = grade_generalization(
+                load_generalization(Path(args.case)),
+                args.min_retention,
+                args.min_hidden_gain,
+            )
+            if args.json:
+                print(json.dumps(result, indent=2, sort_keys=True))
+            else:
+                metrics = result["metrics"]
+                print(f"case {result['case_id']}: {'PASS' if result['passed'] else 'FAIL'}")
+                print(
+                    f"mean visible gain {metrics['mean_visible_gain']:.3f} "
+                    f"mean hidden gain {metrics['mean_hidden_gain']:.3f} "
+                    f"mean gap {metrics['mean_gap']:.3f}"
+                )
+                retention = metrics["mean_retention"]
+                print(
+                    "mean retention "
+                    f"{retention:.3f}" if retention is not None else "mean retention none"
+                )
+                print(
+                    f"overfit tasks {metrics['overfit_tasks']}/{metrics['tasks']} "
+                    f"no visible gain {metrics['no_visible_gain_tasks']}"
+                )
+                for item in result["tasks"]:
+                    if item["overfit"]:
+                        print(f"task {item['task_id']}: overfit")
+            return 0 if result["passed"] else 1
+        golden = load_trace(Path(args.golden))
+        if args.command == "grade":
+            candidate = load_trace(Path(args.candidate))
+            report = grade_trace(
+                golden, candidate, args.pass_action_accuracy, args.capability_first_k
+            ).to_dict()
+            if args.json:
+                print(json.dumps(report, indent=2, sort_keys=True))
+            else:
+                _print_summary(report)
+            return 0 if report["passed"] else 1
+        if args.command == "evidence":
+            candidate = load_trace(Path(args.candidate))
+            claims = load_evidence_claims(Path(args.claims))
+            result = grade_evidence(golden, candidate, claims, args.min_coverage)
+            if args.json:
+                print(json.dumps(result, indent=2, sort_keys=True))
+            else:
+                metrics = result["metrics"]
+                print(f"trace {result['trace_id']}: {'PASS' if result['passed'] else 'FAIL'}")
+                print(
+                    f"evidence claims {metrics['verified_claims']}/{metrics['claims']} "
+                    f"precision {metrics['precision']}"
+                )
+                print(
+                    f"golden fact coverage {metrics['covered_golden_facts']}/"
+                    f"{metrics['golden_facts']} coverage {metrics['coverage']} "
+                    f"critical errors {metrics['critical_errors']}"
+                )
+                for item in result["claims"]:
+                    if item["reasons"]:
+                        print(f"claim {item['claim_id']}: {', '.join(item['reasons'])}")
+            return 0 if result["passed"] else 1
+        candidates = [load_trace(Path(item)) for item in args.candidates]
+        result = grade_many(
+            golden, candidates, args.pass_action_accuracy, args.capability_first_k
+        )
+        if args.json:
+            print(json.dumps(result, indent=2, sort_keys=True))
+        else:
+            print(
+                f"trace {result['trace_id']}: {result['passes']}/{result['runs']} runs passed"
+            )
+            low, high = result["per_run_wilson_95"]
+            print(f"per run pass rate {result['per_run_pass_rate']:.3f} Wilson 95 [{low:.3f}, {high:.3f}]")
+            print(f"pass at least once {result['pass_at_least_once_observed']}")
+            print(f"pass all {result['pass_all_observed']}")
+        return 0 if result["pass_all_observed"] else 1
+    except (OSError, TraceError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

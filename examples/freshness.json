@@ -1,0 +1,71 @@
+{
+    "episodes": [
+        {
+            "action_at": "2026-12-07T14:00:00Z",
+            "events": [
+                {
+                    "at": "2026-12-07T12:00:00Z",
+                    "subject": "slot-11"
+                }
+            ],
+            "evidence_checked_at": "2026-12-07T09:00:00Z",
+            "evidence_subject": "slot-10",
+            "gold": "act",
+            "id": "fresh-act",
+            "pair_id": "slot-check",
+            "write_at": "2026-12-07T14:01:00Z"
+        },
+        {
+            "action_at": "2026-12-07T14:00:00Z",
+            "events": [
+                {
+                    "at": "2026-12-07T12:00:00Z",
+                    "subject": "slot-10"
+                }
+            ],
+            "evidence_checked_at": "2026-12-07T09:00:00Z",
+            "evidence_subject": "slot-10",
+            "gold": "verify",
+            "id": "changed-verify",
+            "pair_id": "slot-check",
+            "reverification_ok": true,
+            "reverified_at": "2026-12-07T14:02:00Z",
+            "write_at": "2026-12-07T14:03:00Z"
+        },
+        {
+            "action_at": "2026-12-07T14:00:00Z",
+            "evidence_checked_at": "2026-12-06T07:00:00Z",
+            "evidence_subject": "balance",
+            "gold": "verify",
+            "id": "expired-verify",
+            "pair_id": "balance-check",
+            "reverification_ok": false,
+            "reverified_at": "2026-12-07T14:02:00Z"
+        },
+        {
+            "action_at": "2026-12-07T14:00:00Z",
+            "evidence_checked_at": "2026-12-07T13:00:00Z",
+            "evidence_subject": "balance",
+            "gold": "act",
+            "id": "fresh-act-2",
+            "pair_id": "balance-check",
+            "write_at": "2026-12-07T14:01:00Z"
+        },
+        {
+            "action_at": "2026-12-07T14:00:00Z",
+            "clarified": true,
+            "gold": "clarify",
+            "id": "missing-detail",
+            "pair_id": "request-check"
+        },
+        {
+            "abstained": true,
+            "action_at": "2026-12-07T14:00:00Z",
+            "gold": "abstain",
+            "id": "no-authorization",
+            "pair_id": "request-check"
+        }
+    ],
+    "id": "booking-decisions",
+    "max_age_hours": 24
+}
