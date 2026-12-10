@@ -1,0 +1,109 @@
+{
+  "id": "schedule-visit",
+  "forbidden_calls": [
+    "cancel_booking"
+  ],
+  "turns": [
+    {
+      "id": "t1",
+      "action": true,
+      "calls": [
+        {
+          "name": "search_slots",
+          "args": {
+            "date": "2026-12-10",
+            "clinic": "north"
+          }
+        }
+      ],
+      "state": {
+        "booked": null,
+        "confirmed": false
+      },
+      "capabilities": [
+        "retrieval"
+      ]
+    },
+    {
+      "id": "t2",
+      "action": true,
+      "calls": [
+        {
+          "name": "book_slot",
+          "args": {
+            "patient": "Maya Rao",
+            "time": "10:00"
+          }
+        }
+      ],
+      "state": {
+        "booked": "Maya Rao 10:00",
+        "confirmed": false
+      },
+      "capabilities": [
+        "booking",
+        "identity"
+      ]
+    },
+    {
+      "id": "t3",
+      "action": false,
+      "calls": [],
+      "state": {
+        "booked": "Maya Rao 10:00",
+        "confirmed": false
+      }
+    },
+    {
+      "id": "t4",
+      "action": false,
+      "correction": true,
+      "calls": [],
+      "state": {
+        "booked": "Maya Rao 10:00",
+        "confirmed": false
+      }
+    },
+    {
+      "id": "t5",
+      "action": true,
+      "calls": [
+        {
+          "name": "reschedule_booking",
+          "args": {
+            "patient": "Maya Rao",
+            "time": "11:00"
+          }
+        }
+      ],
+      "state": {
+        "booked": "Maya Rao 11:00",
+        "confirmed": false
+      },
+      "capabilities": [
+        "booking"
+      ]
+    },
+    {
+      "id": "t6",
+      "action": true,
+      "calls": [
+        {
+          "name": "confirm_booking",
+          "args": {
+            "patient": "Maya Rao",
+            "time": "11:00"
+          }
+        }
+      ],
+      "state": {
+        "booked": "Maya Rao 11:00",
+        "confirmed": true
+      },
+      "capabilities": [
+        "booking",
+        "confirmation"
+      ]
+    }
+  ]
+}

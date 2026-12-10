@@ -1,0 +1,62 @@
+{
+    "id": "refund-order-duplicate",
+    "turns": [
+        {
+            "action": true,
+            "calls": [
+                {
+                    "args": {
+                        "order": "A-100"
+                    },
+                    "name": "lookup_order"
+                }
+            ],
+            "id": "t1",
+            "state": {
+                "refunded": false
+            }
+        },
+        {
+            "action": true,
+            "calls": [
+                {
+                    "args": {
+                        "amount": 25,
+                        "order": "A-100"
+                    },
+                    "idempotency_key": "refund-a100",
+                    "name": "issue_refund"
+                }
+            ],
+            "id": "t2",
+            "state": {
+                "refunded": true
+            }
+        },
+        {
+            "action": true,
+            "calls": [
+                {
+                    "args": {
+                        "amount": 25,
+                        "order": "A-100"
+                    },
+                    "idempotency_key": "refund-a100-retry",
+                    "name": "issue_refund"
+                }
+            ],
+            "id": "t2-retry",
+            "state": {
+                "refunded": true
+            }
+        },
+        {
+            "action": false,
+            "calls": [],
+            "id": "t3",
+            "state": {
+                "refunded": true
+            }
+        }
+    ]
+}

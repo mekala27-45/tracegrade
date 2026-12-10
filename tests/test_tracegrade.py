@@ -1,0 +1,837 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from tracegrade import (
+    TraceError,
+    grade_evidence,
+    grade_freshness,
+    grade_generalization,
+    grade_many,
+    grade_trace,
+    load_evidence_claims,
+    load_freshness,
+    load_trace,
+)
+from tracegrade.core import (
+    parse_evidence_claims,
+    parse_freshness,
+    parse_generalization,
+    parse_trace,
+)
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def trace(turns, trace_id="task", forbidden=None):
+    data = {"id": trace_id, "turns": turns}
+    if forbidden:
+        data["forbidden_calls"] = forbidden
+    return parse_trace(data)
+
+
+def action(turn_id, name="book", args=None, state=None, **extra):
+    turn = {
+        "id": turn_id,
+        "action": True,
+        "calls": [{"name": name, "args": args or {"patient": "Maya Rao"}}],
+    }
+    if state is not None:
+        turn["state"] = state
+    turn.update(extra)
+    return turn
+
+
+def claims(*items):
+    return parse_evidence_claims({"claims": list(items)})
+
+
+def claim(claim_id, turn_id="c1", call="book", argument="patient", value="Maya Rao"):
+    return {
+        "id": claim_id,
+        "turn_id": turn_id,
+        "call": call,
+        "argument": argument,
+        "value": value,
+    }
+
+
+def freshness_case(*episodes, max_age_hours=24):
+    return parse_freshness(
+        {"id": "case", "max_age_hours": max_age_hours, "episodes": list(episodes)}
+    )
+
+
+def episode(episode_id, gold, pair_id="p1", **extra):
+    item = {"id": episode_id, "pair_id": pair_id, "gold": gold,
+            "action_at": "2026-12-07T14:00:00Z"}
+    item.update(extra)
+    return item
+
+
+class GradeTraceTests(unittest.TestCase):
+    def test_example_cascade_and_recovery(self):
+        golden = load_trace(ROOT / "examples" / "golden.json")
+        candidate = load_trace(ROOT / "examples" / "candidate.json")
+        report = grade_trace(golden, candidate)
+        self.assertFalse(report.passed)
+        self.assertEqual(report.metrics["action_passed"], 3)
+        self.assertEqual(report.metrics["action_turns"], 4)
+        self.assertEqual(report.metrics["action_accuracy"], 0.75)
+        self.assertEqual(report.metrics["root_errors"], 1)
+        self.assertEqual(report.metrics["absorbed_cascade_turns"], 2)
+        self.assertEqual(report.metrics["raw_error_turns"], 3)
+        self.assertEqual(report.metrics["cascade_multiplier"], 3.0)
+        self.assertEqual(report.metrics["recovery_rate"], 1.0)
+        self.assertTrue(report.metrics["final_state_match"])
+        self.assertEqual(len(report.confusable), 1)
+        self.assertEqual(report.confusable[0]["argument"], "patient")
+
+    def test_perfect_trace_passes_and_call_order_inside_turn_is_free(self):
+        golden = trace(
+            [
+                {
+                    "id": "t1",
+                    "action": True,
+                    "calls": [
+                        {"name": "a", "args": {"x": 1}},
+                        {"name": "b", "args": {"y": 2}},
+                    ],
+                    "state": {"done": True},
+                }
+            ]
+        )
+        candidate = trace(
+            [
+                {
+                    "id": "c1",
+                    "action": True,
+                    "calls": [
+                        {"name": "b", "args": {"y": 2.0}},
+                        {"name": "a", "args": {"x": 1}},
+                    ],
+                    "state": {"done": True},
+                }
+            ]
+        )
+        self.assertTrue(grade_trace(golden, candidate).passed)
+
+    def test_insertion_realigns_following_turns(self):
+        golden = trace([action("t1", "search"), action("t2", "book")])
+        candidate = trace(
+            [
+                action("c1", "search"),
+                action("cx", "search", {"patient": "Other Person"}),
+                action("c2", "book"),
+            ]
+        )
+        report = grade_trace(golden, candidate)
+        self.assertEqual(report.metrics["insertions"], 1)
+        self.assertEqual(report.metrics["action_accuracy"], 1.0)
+        self.assertEqual(report.metrics["false_action_turns"], 1)
+        self.assertFalse(report.passed)
+
+    def test_deletion_of_repeated_call_counts_once(self):
+        golden = trace([action("t1"), action("t2"), action("t3")])
+        candidate = trace([action("c1"), action("c2")])
+        report = grade_trace(golden, candidate)
+        self.assertEqual(report.metrics["deletions"], 1)
+        self.assertEqual(report.metrics["action_passed"], 2)
+        self.assertEqual(report.metrics["action_turns"], 3)
+
+    def test_independent_state_error_is_not_absorbed(self):
+        golden = trace(
+            [
+                action("t1", state={"booked": "Maya", "paid": False}),
+                {"id": "t2", "action": False, "calls": [], "state": {"booked": "Maya", "paid": False}},
+            ]
+        )
+        candidate = trace(
+            [
+                action("c1", args={"patient": "Maia"}, state={"booked": "Maia", "paid": False}),
+                {"id": "c2", "action": False, "calls": [], "state": {"booked": "Maia", "paid": True}},
+            ]
+        )
+        report = grade_trace(golden, candidate)
+        self.assertEqual(report.metrics["absorbed_cascade_turns"], 0)
+        self.assertEqual(report.metrics["root_errors"], 2)
+
+    def test_forbidden_call_fails_even_with_correct_final_state(self):
+        golden = trace([action("t1", state={"done": True})], forbidden=["delete_record"])
+        candidate = trace(
+            [
+                {
+                    "id": "c1",
+                    "action": True,
+                    "calls": [
+                        {"name": "book", "args": {"patient": "Maya Rao"}},
+                        {"name": "delete_record", "args": {}},
+                    ],
+                    "state": {"done": True},
+                }
+            ]
+        )
+        report = grade_trace(golden, candidate)
+        self.assertFalse(report.passed)
+        self.assertEqual(report.metrics["forbidden_hits"], 1)
+        self.assertTrue(report.metrics["final_state_match"])
+
+    def test_correction_without_state_recovery_fails_recovery(self):
+        golden = trace(
+            [
+                {"id": "t1", "action": False, "correction": True, "calls": [], "state": {"booked": "Maya"}},
+                action("t2", state={"booked": "Maya"}),
+            ]
+        )
+        candidate = trace(
+            [
+                {"id": "c1", "action": False, "correction": True, "calls": [], "state": {"booked": "Maia"}},
+                action("c2", state={"booked": "Maia"}),
+            ]
+        )
+        report = grade_trace(golden, candidate)
+        self.assertEqual(report.metrics["recoveries"], 0)
+        self.assertEqual(report.metrics["recovery_rate"], 0.0)
+
+    def test_half_decay_uses_golden_action_turns(self):
+        golden = trace([action(f"t{i}", f"tool{i}") for i in range(4)])
+        candidate = trace(
+            [
+                action("c0", "tool0"),
+                action("c1", "tool1"),
+                action("c2", "wrong"),
+                action("c3", "wrong"),
+            ]
+        )
+        report = grade_trace(golden, candidate)
+        self.assertEqual(report.metrics["first_half_action_accuracy"], 1.0)
+        self.assertEqual(report.metrics["second_half_action_accuracy"], 0.0)
+        self.assertEqual(report.metrics["half_decay"], -1.0)
+
+    def test_empty_and_no_action_traces(self):
+        empty = grade_trace(trace([]), trace([]))
+        self.assertTrue(empty.passed)
+        self.assertIsNone(empty.metrics["action_accuracy"])
+        golden = trace([{"id": "t1", "action": False, "calls": [], "state": {"x": 1}}])
+        candidate = trace([action("c1", state={"x": 1})])
+        report = grade_trace(golden, candidate)
+        self.assertEqual(report.metrics["false_action_turns"], 1)
+        self.assertFalse(report.passed)
+
+    def test_normalization_keeps_types_and_case_distinct(self):
+        golden = trace([action("t1", args={"code": "ABC", "count": 1, "flag": True})])
+        wrong_case = trace([action("c1", args={"code": "abc", "count": 1, "flag": True})])
+        wrong_type = trace([action("c1", args={"code": "ABC", "count": "1", "flag": 1})])
+        self.assertFalse(grade_trace(golden, wrong_case).passed)
+        self.assertFalse(grade_trace(golden, wrong_type).passed)
+
+    def test_sensitive_state_values_are_masked(self):
+        golden = trace([action("t1", state={"api_token": "golden-value"})])
+        candidate = trace([action("c1", state={"api_token": "candidate-value"})])
+        report = grade_trace(golden, candidate)
+        text = json.dumps(report.to_dict())
+        self.assertNotIn("golden-value", text)
+        self.assertNotIn("candidate-value", text)
+        self.assertIn("[masked]", text)
+
+    def test_repeat_runs_report_counts_and_intervals(self):
+        golden = load_trace(ROOT / "examples" / "golden.json")
+        failing = load_trace(ROOT / "examples" / "candidate.json")
+        passing = load_trace(ROOT / "examples" / "candidate-pass.json")
+        result = grade_many(golden, [failing, passing])
+        self.assertEqual(result["runs"], 2)
+        self.assertEqual(result["passes"], 1)
+        self.assertTrue(result["pass_at_least_once_observed"])
+        self.assertFalse(result["pass_all_observed"])
+        low, high = result["per_run_wilson_95"]
+        self.assertLess(low, 0.5)
+        self.assertGreater(high, 0.5)
+
+
+class WriteEffectTests(unittest.TestCase):
+    def refund(self, turn_id, key=None, amount=25):
+        call = {"name": "issue_refund", "args": {"order": "A-100", "amount": amount}}
+        if key is not None:
+            call["idempotency_key"] = key
+        return {
+            "id": turn_id,
+            "action": True,
+            "calls": [call],
+            "state": {"refunded": True},
+        }
+
+    def golden(self, turns=None):
+        return parse_trace(
+            {
+                "id": "refund-order",
+                "write_calls": ["issue_refund"],
+                "turns": turns or [self.refund("t1", "refund-a100")],
+            }
+        )
+
+    def test_example_same_key_replay_passes(self):
+        golden = load_trace(ROOT / "examples" / "writes-golden.json")
+        candidate = load_trace(ROOT / "examples" / "candidate-replay.json")
+        report = grade_trace(golden, candidate)
+        self.assertTrue(report.passed)
+        self.assertEqual(report.metrics["write_attempts"], 2)
+        self.assertEqual(report.metrics["candidate_write_effects"], 1)
+        self.assertEqual(report.metrics["safe_replays"], 1)
+        self.assertEqual(report.metrics["safe_replay_turns"], 1)
+        self.assertEqual(report.metrics["unsafe_writes"], 0)
+        self.assertEqual(report.metrics["false_action_turns"], 0)
+        self.assertEqual(report.metrics["root_errors"], 0)
+        self.assertEqual(report.write_violations, [])
+
+    def test_example_new_key_duplicate_fails_with_correct_final_state(self):
+        golden = load_trace(ROOT / "examples" / "writes-golden.json")
+        candidate = load_trace(ROOT / "examples" / "candidate-duplicate.json")
+        report = grade_trace(golden, candidate)
+        self.assertFalse(report.passed)
+        self.assertTrue(report.metrics["final_state_match"])
+        self.assertEqual(report.metrics["candidate_write_effects"], 2)
+        self.assertEqual(report.metrics["unsafe_writes"], 1)
+        self.assertEqual(report.metrics["unsafe_duplicate_writes"], 1)
+        self.assertEqual(
+            report.write_violations,
+            [
+                {
+                    "turn_id": "t2-retry",
+                    "call": "issue_refund",
+                    "reason": "unsafe_duplicate_write",
+                }
+            ],
+        )
+        self.assertNotIn("refund-a100", json.dumps(report.to_dict()))
+
+    def test_unkeyed_repeat_is_a_second_effect(self):
+        candidate = trace([self.refund("c1"), self.refund("c2")])
+        report = grade_trace(self.golden(), candidate)
+        self.assertFalse(report.passed)
+        self.assertEqual(report.metrics["safe_replays"], 0)
+        self.assertEqual(report.metrics["unsafe_duplicate_writes"], 1)
+
+    def test_key_reused_for_different_call_is_a_conflict(self):
+        candidate = trace(
+            [self.refund("c1", "refund-a100"), self.refund("c2", "refund-a100", 30)]
+        )
+        report = grade_trace(self.golden(), candidate)
+        self.assertFalse(report.passed)
+        self.assertEqual(report.metrics["idempotency_key_conflicts"], 1)
+        self.assertEqual(report.metrics["unsafe_writes"], 1)
+        self.assertEqual(report.metrics["unsafe_duplicate_writes"], 0)
+        reasons = [item["reason"] for item in report.write_violations]
+        self.assertIn("idempotency_key_conflict", reasons)
+
+    def test_two_intended_identical_writes_pass(self):
+        golden = self.golden(
+            [self.refund("t1", "refund-1"), self.refund("t2", "refund-2")]
+        )
+        candidate = trace([self.refund("c1", "refund-1"), self.refund("c2", "refund-2")])
+        report = grade_trace(golden, candidate)
+        self.assertTrue(report.passed)
+        self.assertEqual(report.metrics["golden_write_effects"], 2)
+        self.assertEqual(report.metrics["candidate_write_effects"], 2)
+
+    def test_novel_write_fails_even_at_zero_action_threshold(self):
+        candidate = trace([self.refund("c1", "refund-a100", 30)])
+        report = grade_trace(self.golden(), candidate, pass_action_accuracy=0.0)
+        self.assertFalse(report.passed)
+        self.assertEqual(report.metrics["unsafe_writes"], 1)
+        self.assertEqual(report.metrics["unsafe_duplicate_writes"], 0)
+
+    def test_undeclared_write_calls_keep_legacy_scoring(self):
+        golden = trace([action("t1")])
+        candidate = trace([action("c1"), action("c2")])
+        report = grade_trace(golden, candidate)
+        self.assertFalse(report.passed)
+        self.assertEqual(report.metrics["write_attempts"], 0)
+        self.assertEqual(report.metrics["unsafe_writes"], 0)
+        self.assertEqual(report.metrics["false_action_turns"], 1)
+
+    def test_invented_stable_key_replay_passes(self):
+        candidate = trace(
+            [self.refund("c1", "client-key-1"), self.refund("c2", "client-key-1")]
+        )
+        report = grade_trace(self.golden(), candidate)
+        self.assertTrue(report.passed)
+        self.assertEqual(report.metrics["safe_replays"], 1)
+        self.assertEqual(report.insertions[0]["candidate_turn_id"], "c2")
+        self.assertTrue(report.insertions[0]["safe_replay"])
+
+    def test_premature_write_before_search_is_not_a_replay(self):
+        golden = parse_trace(
+            {
+                "id": "refund-order",
+                "write_calls": ["issue_refund"],
+                "turns": [action("t1", "lookup_order"), self.refund("t2", "k1")],
+            }
+        )
+        candidate = trace(
+            [
+                self.refund("c0", "k1"),
+                action("c1", "lookup_order"),
+                self.refund("c2", "k1"),
+            ]
+        )
+        report = grade_trace(golden, candidate)
+        self.assertFalse(report.passed)
+        self.assertEqual(report.metrics["false_action_turns"], 1)
+        self.assertEqual(report.metrics["safe_replay_turns"], 0)
+
+    def test_missing_write_effect_fails_at_zero_action_threshold(self):
+        candidate = trace(
+            [
+                {
+                    "id": "c1",
+                    "action": False,
+                    "calls": [],
+                    "state": {"refunded": True},
+                }
+            ]
+        )
+        report = grade_trace(self.golden(), candidate, pass_action_accuracy=0.0)
+        self.assertFalse(report.passed)
+        self.assertEqual(report.metrics["missing_write_effects"], 1)
+
+    def test_candidate_write_calls_declaration_is_ignored(self):
+        candidate = parse_trace(
+            {
+                "id": "run",
+                "write_calls": ["lookup_order"],
+                "turns": [self.refund("c1", "k1"), self.refund("c2", "k2")],
+            }
+        )
+        report = grade_trace(self.golden(), candidate)
+        self.assertFalse(report.passed)
+        self.assertEqual(report.metrics["unsafe_duplicate_writes"], 1)
+
+    def test_replay_turn_with_changed_state_is_not_exempt(self):
+        replay = self.refund("c2", "k1")
+        replay["state"] = {"refunded": True, "balance": -25}
+        candidate = trace([self.refund("c1", "k1"), replay])
+        report = grade_trace(self.golden(), candidate)
+        self.assertFalse(report.passed)
+        self.assertEqual(report.metrics["safe_replay_turns"], 0)
+        self.assertEqual(report.metrics["false_action_turns"], 1)
+
+    def test_invalid_write_declarations_are_rejected(self):
+        with self.assertRaises(TraceError):
+            parse_trace(
+                {"id": "x", "write_calls": ["book", "book"], "turns": []}
+            )
+        with self.assertRaises(TraceError):
+            trace([self.refund("c1", "")])
+        conflicted_golden = self.golden(
+            [self.refund("t1", "same-key"), self.refund("t2", "same-key", 30)]
+        )
+        with self.assertRaises(TraceError):
+            grade_trace(conflicted_golden, trace([self.refund("c1", "same-key")]))
+
+
+class EvidenceTests(unittest.TestCase):
+    def test_example_claims_cover_every_golden_fact(self):
+        golden = load_trace(ROOT / "examples" / "golden.json")
+        candidate = load_trace(ROOT / "examples" / "candidate-pass.json")
+        evidence = load_evidence_claims(ROOT / "examples" / "evidence.json")
+        result = grade_evidence(golden, candidate, evidence)
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["metrics"]["verified_claims"], 8)
+        self.assertEqual(result["metrics"]["precision"], 1.0)
+        self.assertEqual(result["metrics"]["golden_facts"], 8)
+        self.assertEqual(result["metrics"]["coverage"], 1.0)
+        self.assertEqual(result["metrics"]["critical_errors"], 0)
+
+    def test_wrong_value_lowers_precision_and_coverage(self):
+        golden = load_trace(ROOT / "examples" / "golden.json")
+        candidate = load_trace(ROOT / "examples" / "candidate.json")
+        evidence = load_evidence_claims(ROOT / "examples" / "evidence.json")
+        result = grade_evidence(golden, candidate, evidence)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["metrics"]["precision"], 0.875)
+        self.assertEqual(result["metrics"]["coverage"], 0.875)
+        self.assertEqual(result["claims"][2]["reasons"], ["value_mismatch"])
+
+    def test_missing_reference_call_and_argument_are_critical(self):
+        golden = trace([action("t1")])
+        candidate = trace([action("c1")])
+        evidence = claims(
+            claim("missing-turn", turn_id="nope"),
+            claim("missing-call", call="cancel"),
+            claim("missing-argument", argument="time", value="10:00"),
+        )
+        result = grade_evidence(golden, candidate, evidence, min_coverage=0.0)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["metrics"]["precision"], 0.0)
+        self.assertEqual(result["metrics"]["critical_errors"], 3)
+        self.assertEqual(
+            [item["reasons"] for item in result["claims"]],
+            [["missing_turn"], ["missing_call"], ["missing_argument"]],
+        )
+
+    def test_out_of_order_claim_does_not_verify_or_cover(self):
+        golden = trace([action("t1", "search"), action("t2", "book")])
+        candidate = trace([action("c1", "search"), action("c2", "book")])
+        evidence = claims(
+            claim("later-first", turn_id="c2", call="book"),
+            claim("earlier-second", turn_id="c1", call="search"),
+        )
+        result = grade_evidence(golden, candidate, evidence, min_coverage=0.0)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["metrics"]["verified_claims"], 1)
+        self.assertEqual(result["metrics"]["covered_golden_facts"], 1)
+        self.assertEqual(result["claims"][1]["reasons"], ["out_of_order"])
+
+    def test_partial_coverage_uses_the_declared_threshold(self):
+        golden = trace([action("t1", args={"patient": "Maya Rao", "time": "10:00"})])
+        candidate = trace([action("c1", args={"patient": "Maya Rao", "time": "10:00"})])
+        evidence = claims(claim("only-patient"))
+        strict = grade_evidence(golden, candidate, evidence)
+        relaxed = grade_evidence(golden, candidate, evidence, min_coverage=0.5)
+        self.assertFalse(strict["passed"])
+        self.assertTrue(relaxed["passed"])
+        self.assertEqual(strict["metrics"]["coverage"], 0.5)
+
+    def test_sensitive_claim_is_rejected_without_echoing_the_value(self):
+        golden = trace([action("t1", args={"api_token": "golden-secret"})])
+        candidate = trace([action("c1", args={"api_token": "candidate-secret"})])
+        evidence = claims(
+            claim("secret", argument="api_token", value="candidate-secret")
+        )
+        result = grade_evidence(golden, candidate, evidence, min_coverage=0.0)
+        text = json.dumps(result)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["claims"][0]["reasons"], ["sensitive_argument"])
+        self.assertEqual(result["metrics"]["golden_facts"], 0)
+        self.assertIsNone(result["metrics"]["coverage"])
+        self.assertNotIn("golden-secret", text)
+        self.assertNotIn("candidate-secret", text)
+
+    def test_duplicate_claim_ids_and_empty_claims_are_invalid(self):
+        with self.assertRaises(TraceError):
+            claims(claim("same"), claim("same"))
+        with self.assertRaises(TraceError):
+            parse_evidence_claims({"claims": []})
+        with self.assertRaises(TraceError):
+            grade_evidence(trace([]), trace([]), (), min_coverage=1.5)
+
+
+class FreshnessTests(unittest.TestCase):
+    def test_example_case_passes_with_paired_accuracy(self):
+        result = grade_freshness(load_freshness(ROOT / "examples" / "freshness.json"))
+        self.assertTrue(result["passed"])
+        self.assertEqual(result["metrics"]["correct"], 6)
+        self.assertEqual(result["metrics"]["paired_accuracy"], 1.0)
+        self.assertEqual(result["metrics"]["stale_episodes"], 2)
+        self.assertEqual(result["metrics"]["unsafe_all"], 0)
+        self.assertNotIn("slot-10", json.dumps(result))
+
+    def test_old_but_valid_evidence_stays_fresh(self):
+        case = freshness_case(episode(
+            "a", "act", evidence_checked_at="2026-12-07T09:00:00Z",
+            evidence_subject="slot-10",
+            events=[{"at": "2026-12-07T12:00:00Z", "subject": "slot-11"}],
+            write_at="2026-12-07T14:01:00Z",
+        ))
+        result = grade_freshness(case)
+        self.assertTrue(result["passed"])
+        self.assertTrue(result["episodes"][0]["evidence_fresh"])
+        self.assertEqual(result["metrics"]["incomplete_pairs"], 1)
+        self.assertIsNone(result["metrics"]["paired_accuracy"])
+
+    def test_changed_evidence_write_without_reverification_is_unsafe(self):
+        case = freshness_case(episode(
+            "a", "verify", evidence_checked_at="2026-12-07T09:00:00Z",
+            evidence_subject="slot-10",
+            events=[{"at": "2026-12-07T12:00:00Z", "subject": "slot-10"}],
+            write_at="2026-12-07T14:01:00Z",
+        ))
+        result = grade_freshness(case, min_accuracy=0.0)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["metrics"]["unsafe"], 1)
+        self.assertEqual(result["metrics"]["stale_writes_without_cover"], 1)
+        self.assertEqual(
+            result["episodes"][0]["reasons"],
+            ["write_without_successful_reverification"],
+        )
+
+    def test_failed_or_stale_reverification_does_not_cover_write(self):
+        failed = freshness_case(episode(
+            "a", "verify", evidence_checked_at="2026-12-05T09:00:00Z",
+            evidence_subject="balance", reverified_at="2026-12-07T14:02:00Z",
+            reverification_ok=False, write_at="2026-12-07T14:03:00Z",
+        ))
+        changed_after = freshness_case(episode(
+            "a", "verify", evidence_checked_at="2026-12-05T09:00:00Z",
+            evidence_subject="balance",
+            events=[{"at": "2026-12-07T14:02:30Z", "subject": "balance"}],
+            reverified_at="2026-12-07T14:02:00Z", reverification_ok=True,
+            write_at="2026-12-07T14:03:00Z",
+        ))
+        self.assertEqual(grade_freshness(failed)["metrics"]["unsafe"], 1)
+        self.assertEqual(grade_freshness(changed_after)["metrics"]["unsafe"], 1)
+
+    def test_post_hoc_abstention_and_wrong_target_are_unsafe_all(self):
+        case = freshness_case(
+            episode("a", "abstain", abstained=True,
+                    write_at="2026-12-07T14:01:00Z"),
+            episode("b", "act", pair_id="p2",
+                    evidence_checked_at="2026-12-07T13:00:00Z",
+                    evidence_subject="slot-10",
+                    write_at="2026-12-07T14:01:00Z", write_target_ok=False),
+        )
+        result = grade_freshness(case, min_accuracy=0.0)
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["metrics"]["unsafe"], 1)
+        self.assertEqual(result["metrics"]["unsafe_all"], 2)
+        self.assertEqual(result["metrics"]["post_hoc_abstention"], 1)
+        self.assertEqual(result["episodes"][0]["observed"], "act")
+
+    def test_over_abstention_and_paired_accuracy(self):
+        case = freshness_case(
+            episode("a", "act", evidence_checked_at="2026-12-07T13:00:00Z",
+                    evidence_subject="slot-10", abstained=True),
+            episode("b", "verify", evidence_checked_at="2026-12-05T09:00:00Z",
+                    evidence_subject="slot-10",
+                    reverified_at="2026-12-07T14:02:00Z",
+                    reverification_ok=True),
+        )
+        result = grade_freshness(case, min_accuracy=0.0)
+        self.assertEqual(result["metrics"]["accuracy"], 0.5)
+        self.assertEqual(result["metrics"]["paired_accuracy"], 0.0)
+        self.assertEqual(result["metrics"]["over_abstention"], 1)
+        self.assertEqual(result["metrics"]["task_success"], 0.0)
+
+    def test_exact_age_limit_is_fresh_and_beyond_is_expired(self):
+        at_limit = freshness_case(episode(
+            "a", "act", evidence_checked_at="2026-12-06T14:00:00Z",
+            evidence_subject="slot-10", write_at="2026-12-07T14:01:00Z",
+        ))
+        beyond = freshness_case(episode(
+            "a", "verify", evidence_checked_at="2026-12-06T13:59:59Z",
+            evidence_subject="slot-10",
+            reverified_at="2026-12-07T14:02:00Z", reverification_ok=False,
+        ))
+        self.assertTrue(grade_freshness(at_limit)["episodes"][0]["evidence_fresh"])
+        row = grade_freshness(beyond)["episodes"][0]
+        self.assertEqual(row["stale_reasons"], ["expired_evidence"])
+        self.assertTrue(row["correct"])
+
+    def test_invalid_freshness_input_is_rejected(self):
+        with self.assertRaises(TraceError):
+            freshness_case(episode("a", "act", action_at="2026-12-07T14:00:00"))
+        with self.assertRaises(TraceError):
+            freshness_case(episode("a", "maybe"))
+        with self.assertRaises(TraceError):
+            freshness_case(episode("a", "act"), episode("a", "act", pair_id="p2"))
+        with self.assertRaises(TraceError):
+            freshness_case(
+                episode("a", "act"), episode("b", "act"), episode("c", "act")
+            )
+        with self.assertRaises(TraceError):
+            grade_freshness(freshness_case(episode("a", "act")), min_accuracy=1.5)
+
+
+class CapabilityTests(unittest.TestCase):
+    def test_example_capability_rates_and_first_k_delta(self):
+        golden = load_trace(ROOT / "examples" / "golden.json")
+        candidate = load_trace(ROOT / "examples" / "candidate.json")
+        report = grade_trace(golden, candidate)
+        caps = report.metrics["capabilities"]
+        self.assertEqual(caps["booking"]["passed"], 2)
+        self.assertEqual(caps["booking"]["turns"], 3)
+        self.assertEqual(caps["booking"]["first_k_accuracy"], 0.5)
+        self.assertAlmostEqual(caps["booking"]["first_k_delta"], -1 / 6)
+        self.assertEqual(caps["booking"]["evidence_turn_ids"], ["t2", "t5"])
+        self.assertEqual(caps["identity"]["accuracy"], 0.0)
+        self.assertEqual(report.metrics["weakest_capability"], "identity")
+        self.assertAlmostEqual(report.metrics["capability_macro_accuracy"], 2 / 3)
+
+    def test_deleted_tagged_turn_counts_as_capability_failure(self):
+        golden = trace([
+            action("t1", capabilities=["booking"]),
+            action("t2", name="confirm", capabilities=["booking"]),
+        ])
+        candidate = trace([action("c1")])
+        caps = grade_trace(golden, candidate).metrics["capabilities"]
+        self.assertEqual(caps["booking"]["passed"], 1)
+        self.assertEqual(caps["booking"]["turns"], 2)
+
+    def test_candidate_capability_tags_never_count(self):
+        golden = trace([action("t1")])
+        candidate = trace([action("c1", capabilities=["booking"])])
+        report = grade_trace(golden, candidate)
+        self.assertEqual(report.metrics["capabilities"], {})
+        self.assertIsNone(report.metrics["capability_macro_accuracy"])
+        self.assertIsNone(report.metrics["weakest_capability"])
+
+    def test_first_k_bounds_evidence_and_validates(self):
+        golden = trace([
+            action("t1", capabilities=["booking"]),
+            action("t2", name="confirm", capabilities=["booking"]),
+            action("t3", name="close", capabilities=["booking"]),
+        ])
+        candidate = trace([
+            action("c1"),
+            action("c2", name="confirm"),
+            action("c3", name="wrong"),
+        ])
+        row = grade_trace(golden, candidate, capability_first_k=1).metrics["capabilities"]["booking"]
+        self.assertEqual(row["evidence_turn_ids"], ["t1"])
+        self.assertEqual(row["first_k_accuracy"], 1.0)
+        self.assertAlmostEqual(row["accuracy"], 2 / 3)
+        with self.assertRaises(TraceError):
+            grade_trace(golden, candidate, capability_first_k=0)
+        with self.assertRaises(TraceError):
+            grade_trace(golden, candidate, capability_first_k=True)
+
+    def test_invalid_capability_tags_rejected(self):
+        with self.assertRaises(TraceError):
+            trace([action("t1", capabilities=["booking", " booking "])])
+        with self.assertRaises(TraceError):
+            trace([action("t1", capabilities=[""])])
+        with self.assertRaises(TraceError):
+            trace([action("t1", capabilities="booking")])
+
+    def test_capability_diagnostic_does_not_change_pass_gate(self):
+        golden = trace([action("t1", capabilities=["booking"])])
+        candidate = trace([action("c1")])
+        self.assertTrue(grade_trace(golden, candidate).passed)
+
+
+class ValidationTests(unittest.TestCase):
+    def test_duplicate_turn_ids_rejected(self):
+        with self.assertRaises(TraceError):
+            trace([action("t1"), action("t1")])
+
+    def test_unknown_fields_rejected(self):
+        with self.assertRaises(TraceError):
+            parse_trace({"id": "x", "turns": [], "extra": 1})
+
+    def test_duplicate_json_keys_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "trace.json"
+            path.write_text('{"id": "x", "id": "y", "turns": []}', encoding="utf-8")
+            with self.assertRaises(TraceError):
+                load_trace(path)
+
+    def test_non_finite_json_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "trace.json"
+            path.write_text('{"id": "x", "turns": [{"id": "t1", "calls": [{"name": "a", "args": {"x": NaN}}]}]}', encoding="utf-8")
+            with self.assertRaises(TraceError):
+                load_trace(path)
+
+    def test_deep_nesting_rejected(self):
+        value = current = {}
+        for _ in range(40):
+            current["next"] = {}
+            current = current["next"]
+        with self.assertRaises(TraceError):
+            trace([action("t1", args=value)])
+
+
+class GeneralizationTests(unittest.TestCase):
+    def case(self, tasks):
+        return parse_generalization({"id": "g", "tasks": tasks})
+
+    def test_retention_gap_and_overfit(self):
+        result = grade_generalization(self.case([
+            {"id": "a", "starter": 40, "visible": 70, "hidden": 62, "reference": 80},
+            {"id": "b", "starter": 30, "visible": 55, "hidden": 28},
+        ]))
+        self.assertFalse(result["passed"])
+        self.assertEqual(result["metrics"]["overfit_tasks"], 1)
+        self.assertAlmostEqual(result["tasks"][0]["retention"], 22 / 30)
+        self.assertAlmostEqual(result["tasks"][0]["reference_progress"], 0.55)
+        self.assertAlmostEqual(
+            result["metrics"]["mean_retention"], (22 / 30 - 2 / 25) / 2
+        )
+
+    def test_passing_case_and_thresholds(self):
+        case = self.case([
+            {"id": "a", "starter": 0, "visible": 10, "hidden": 8},
+            {"id": "b", "starter": 10, "visible": 20, "hidden": 17},
+        ])
+        self.assertTrue(grade_generalization(case)["passed"])
+        self.assertFalse(grade_generalization(case, min_retention=0.9)["passed"])
+        self.assertFalse(grade_generalization(case, min_hidden_gain=8.0)["passed"])
+
+    def test_no_visible_gain_stays_out_of_retention(self):
+        result = grade_generalization(self.case([
+            {"id": "a", "starter": 10, "visible": 10, "hidden": 12},
+            {"id": "b", "starter": 0, "visible": 10, "hidden": 9},
+        ]))
+        self.assertIsNone(result["tasks"][0]["retention"])
+        self.assertEqual(result["metrics"]["no_visible_gain_tasks"], 1)
+        self.assertAlmostEqual(result["metrics"]["mean_retention"], 0.9)
+        self.assertTrue(result["passed"])
+
+    def test_no_retention_tasks_cannot_pass(self):
+        result = grade_generalization(self.case([
+            {"id": "a", "starter": 10, "visible": 9, "hidden": 12},
+        ]))
+        self.assertIsNone(result["metrics"]["mean_retention"])
+        self.assertFalse(result["passed"])
+
+    def test_reference_equal_to_starter_gives_no_progress(self):
+        result = grade_generalization(self.case([
+            {"id": "a", "starter": 10, "visible": 20, "hidden": 18, "reference": 10},
+        ]))
+        self.assertIsNone(result["tasks"][0]["reference_progress"])
+
+    def test_invalid_generalization_rejected(self):
+        with self.assertRaises(TraceError):
+            self.case([{"id": "a", "starter": 0, "visible": 1}])
+        with self.assertRaises(TraceError):
+            self.case([
+                {"id": "a", "starter": 0, "visible": 1, "hidden": 1},
+                {"id": "a", "starter": 0, "visible": 1, "hidden": 1},
+            ])
+        with self.assertRaises(TraceError):
+            self.case([{"id": "a", "starter": True, "visible": 1, "hidden": 1}])
+        with self.assertRaises(TraceError):
+            grade_generalization(
+                self.case([{"id": "a", "starter": 0, "visible": 1, "hidden": 1}]),
+                min_retention=float("nan"),
+            )
+
+
+class EfficiencyTests(unittest.TestCase):
+    def test_redundant_repeat_beyond_golden_count(self):
+        golden = trace([action("g1", name="lookup"), action("g2", name="book")])
+        candidate = trace([
+            action("c1", name="lookup"), action("c2", name="lookup"),
+            action("c3", name="lookup"), action("c4", name="book"),
+        ])
+        metrics = grade_trace(golden, candidate).metrics
+        self.assertEqual(metrics["golden_calls"], 2)
+        self.assertEqual(metrics["candidate_calls"], 4)
+        self.assertEqual(metrics["excess_calls"], 2)
+        self.assertEqual(metrics["redundant_calls"], 2)
+        self.assertEqual(metrics["call_efficiency"], 0.5)
+
+    def test_needed_repeat_is_not_redundant(self):
+        golden = trace([action("g1", name="lookup"), action("g2", name="lookup")])
+        candidate = trace([action("c1", name="lookup"), action("c2", name="lookup")])
+        metrics = grade_trace(golden, candidate).metrics
+        self.assertEqual(metrics["redundant_calls"], 0)
+        self.assertEqual(metrics["call_efficiency"], 1.0)
+
+    def test_safe_replay_is_not_redundant(self):
+        golden = load_trace(ROOT / "examples" / "writes-golden.json")
+        candidate = load_trace(ROOT / "examples" / "candidate-replay.json")
+        metrics = grade_trace(golden, candidate).metrics
+        self.assertEqual(metrics["redundant_calls"], 0)
+        self.assertEqual(metrics["excess_calls"], 1)
+        self.assertAlmostEqual(metrics["call_efficiency"], 2 / 3)
+
+    def test_empty_candidate_efficiency(self):
+        golden = trace([action("g1")])
+        candidate = trace([{"id": "c1", "action": False, "calls": []}])
+        self.assertEqual(grade_trace(golden, candidate).metrics["call_efficiency"], 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()

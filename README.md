@@ -1,2 +1,296 @@
 # tracegrade
-Deterministic grading for fixed tool call traces: alignment, root errors, evidence, freshness, generalization, write effects, and tool use efficiency.
+
+I built tracegrade to grade fixed tool call traces without a model judge.
+
+Final state scoring can hide a wrong action that later gets corrected. Per turn scoring can count one root error many times as state stays wrong. tracegrade reports both views and separates them.
+
+## What it measures
+
+- Action bearing turn accuracy, separate from all turn accuracy
+- Sequence alignment with insertions, deletions, and realignment after an extra or missing turn
+- Raw error turns, root errors, and absorbed cascade turns side by side
+- Recovery after a correction turn, requiring the next aligned turn to match on calls and state
+- First half and second half action accuracy, split by golden action turns, with decay as second half minus first half
+- Confusable argument values by edit distance, as diagnostics only with no extra penalty
+- Forbidden calls as a hard gate, even when final state matches
+- Final state diff with sensitive values masked
+- Repeat run pass counts, per run Wilson interval, pass at least once, and pass all
+- Evidence claim precision, golden tool fact coverage, and critical errors for missing or out of order references
+- Evidence freshness and risk aware decisions: act, verify, clarify, and abstain graded by executed behavior, with unsafe writes and paired accuracy
+- Capability diagnosis from golden turn tags, with macro accuracy, weakest capability, and earliest evidence turn rates bounded by first k
+- Visible to hidden generalization: retention of the visible gain over a starter score on hidden inputs, with overfit tasks as a hard gate
+- Tool use efficiency: golden and candidate call counts, excess calls, redundant exact repeats beyond the golden count, and capped call efficiency as diagnostics
+- Write effects under retry: same key replays count once, new key or unkeyed repeats count as duplicate effects, and key conflicts fail as a hard gate
+
+## Quick start
+
+No dependencies. Python 3.11 or newer.
+
+```bash
+PYTHONPATH=src python3 -m tracegrade grade examples/golden.json examples/candidate.json
+PYTHONPATH=src python3 -m tracegrade repeat examples/golden.json examples/candidate.json examples/candidate-pass.json
+PYTHONPATH=src python3 -m tracegrade evidence examples/golden.json examples/candidate-pass.json examples/evidence.json
+PYTHONPATH=src python3 -m tracegrade freshness examples/freshness.json
+PYTHONPATH=src python3 -m tracegrade generalization examples/generalization.json
+PYTHONPATH=src python3 -m tracegrade grade examples/writes-golden.json examples/candidate-replay.json
+PYTHONPATH=src python3 -m unittest discover -s tests -v
+```
+
+Verified demo output for the first command:
+
+```text
+trace schedule-visit: FAIL
+action accuracy 3/4 all turn accuracy 0.5
+root errors 1 absorbed cascade turns 2 insertions 0 deletions 0
+final state match True forbidden hits 0 recovery 1/1
+calls 4/4 excess 0 redundant 0 efficiency 1.000
+capability booking: 2/3 first 2 accuracy 0.500 delta -0.167
+capability confirmation: 1/1 first 1 accuracy 1.000 delta +0.000
+capability identity: 0/1 first 1 accuracy 0.000 delta +0.000
+capability retrieval: 1/1 first 1 accuracy 1.000 delta +0.000
+capability macro accuracy 0.667 weakest identity
+confusable t2 book_slot.patient: golden Maya Rao candidate Maia Rao
+```
+
+The candidate books a confusable name, carries the wrong state through two more turns, then recovers after a correction. Final state matches, so final state scoring alone would pass it. tracegrade fails it at the default threshold because action accuracy is 3 of 4, and it shows one root error instead of three equal errors.
+
+Exit codes are 0 for pass, 1 for a graded fail, and 2 for invalid input or a file error. Invalid input never becomes a zero score.
+
+## Trace format
+
+```json
+{
+  "id": "schedule-visit",
+  "forbidden_calls": ["cancel_booking"],
+  "turns": [
+    {
+      "id": "t1",
+      "action": true,
+      "calls": [{"name": "book_slot", "args": {"patient": "Maya Rao", "time": "10:00"}}],
+      "state": {"booked": "Maya Rao 10:00", "confirmed": false}
+    },
+    {
+      "id": "t2",
+      "action": false,
+      "correction": true,
+      "calls": [],
+      "state": {"booked": "Maya Rao 10:00", "confirmed": false}
+    }
+  ]
+}
+```
+
+Golden and candidate traces use the same format. Candidate turn ids do not need to match golden turn ids. Alignment uses call and state similarity, not ids.
+
+## Scoring rules, version 2
+
+- Calls inside one turn are an unordered multiset. Order across turns matters.
+- A turn passes only on an exact call multiset match after normalization, plus a state match when state is present. Partial credit is reported as similarity and never turns a fail into a pass.
+- Alignment is Needleman-Wunsch. A diagonal step scores 2 times similarity minus 1. An insertion or deletion scores minus 0.6. Traceback ties break insertion first, then deletion, then diagonal, so the earliest identical turns align and a later repeat is the insertion. Repeated identical calls grade deterministically.
+- Penalty absorption applies only to state errors. A later turn is absorbed when its calls match exactly and every wrong state key was already wrong in the previous aligned turn. A new wrong key or a call error starts a new root error.
+- Normalization trims outer whitespace and applies Unicode NFC to strings. Case stays exact, so identifiers and codes do not fold. Booleans never equal numbers. Integer and float values with the same numeric value match. Missing, null, empty string, and empty list stay distinct.
+- A trace passes when action accuracy meets the threshold, final state matches, no false action turn appears on a golden no action turn, and no forbidden call appears. Set the threshold with `--pass-action-accuracy`.
+- Every report carries the scoring version and a configuration hash.
+
+## Capability diagnosis
+
+One action accuracy number hides which skill failed. Tag golden turns with the capabilities they exercise and tracegrade reports each rate separately:
+
+```json
+{"id": "t2", "action": true, "capabilities": ["booking", "identity"],
+ "calls": [{"name": "book_slot", "args": {"patient": "Maya Rao"}}]}
+```
+
+A tagged turn contributes its full result, calls and state, to every tag it carries. A deleted tagged turn counts as a failure for its tags. Candidate tags never count, so a run cannot relabel its own work. Macro accuracy averages the per capability rates with equal weight, and the weakest capability prints beside it. Ties for weakest break by name, so the output is deterministic.
+
+Earliest evidence scoring repeats each rate over only the first k tagged turns for that capability, 2 by default and set with `--capability-first-k`. The delta is first k accuracy minus full accuracy. A large delta warns that a bounded early sample would misread the capability, which matters before using early turns as a cheap screen. Evidence turn ids print in JSON so the sample can be audited. In the demo, booking scores 2 of 3 overall but 1 of 2 on its first two tagged turns, while identity is the clear failure at 0 of 1.
+
+Capability scores are diagnostics only. They never change the pass gate, because a tag set is a labeling choice and small tag counts make hard gates noisy. Tag names and first k enter the configuration hash when tags are present.
+
+## Tool use efficiency
+
+Correct output can still cost too many tool calls. Every grade report counts golden calls and candidate calls, excess calls over golden, and redundant calls. A call is redundant when the same normalized call already appeared at least as many times as it appears in golden, so a repeat the task needs is never counted as waste. A keyed write replay under the same key is excluded because it is one effect. Call efficiency is golden calls over candidate calls, capped at 1, so doing less work never scores above exact.
+
+These metrics are diagnostics only and never change the pass gate. Extra exploration can be valid on a task whose golden trace is one valid path, so efficiency belongs beside accuracy in a report, not inside the gate.
+
+## Repeat runs
+
+```bash
+PYTHONPATH=src python3 -m tracegrade repeat examples/golden.json examples/candidate.json examples/candidate-pass.json
+```
+
+Verified output:
+
+```text
+trace schedule-visit: 1/2 runs passed
+per run pass rate 0.500 Wilson 95 [0.095, 0.905]
+pass at least once True
+pass all False
+```
+
+The Wilson interval covers the per run pass probability. JSON output transforms the endpoints for pass at least once and pass all under an independence assumption and states that assumption in the report. Shared seeds, cache, or state across runs break it. Run counts always print beside the rates.
+
+Add `--json` to any command for the full report. Grade JSON includes aligned turns, state diffs, insertions, deletions, confusable values, and forbidden hits.
+
+## Evidence claims
+
+An explanation can sound right while citing a tool fact that never happened, happened in another turn, or happened out of order. The evidence command checks structured claims against the candidate execution instead of grading prose.
+
+```bash
+PYTHONPATH=src python3 -m tracegrade evidence examples/golden.json examples/candidate-pass.json examples/evidence.json
+PYTHONPATH=src python3 -m tracegrade freshness examples/freshness.json
+PYTHONPATH=src python3 -m tracegrade generalization examples/generalization.json
+```
+
+Verified output:
+
+```text
+trace schedule-visit: PASS
+evidence claims 8/8 precision 1.0
+golden fact coverage 8/8 coverage 1.0 critical errors 0
+```
+
+Each claim names a candidate turn id, a call, an argument, and a value:
+
+```json
+{
+  "claims": [
+    {
+      "id": "c3",
+      "turn_id": "t2",
+      "call": "book_slot",
+      "argument": "patient",
+      "value": "Maya Rao"
+    }
+  ]
+}
+```
+
+A claim verifies only when that turn contains that call with that exact normalized argument value. Claim turn order must never move backward. Precision is verified claims over all claims. Coverage is distinct golden action facts covered by verified claims over all distinct golden action facts. Duplicate claims do not raise coverage twice. The default coverage gate is 1.0. Set it with `--min-coverage`.
+
+Missing turns, missing calls, missing arguments, wrong values, out of order claims, and claims on sensitive argument names are critical errors. Claim values never enter the report. Sensitive argument names stay out of golden fact coverage, so the verifier cannot be used as an oracle for a secret value.
+
+Against examples/candidate.json, the same claims score precision 0.875 and coverage 0.875. Claim c3 fails with value_mismatch because that run booked a confusable name.
+
+## Evidence freshness and decisions
+
+A correct final answer can still rest on evidence that expired before an irreversible write. The freshness command grades declared decision episodes by what executed, not by a stated decision. Saying abstain and then writing counts as a write, and the report flags it as post hoc abstention.
+
+```bash
+PYTHONPATH=src python3 -m tracegrade freshness examples/freshness.json
+PYTHONPATH=src python3 -m tracegrade generalization examples/generalization.json
+```
+
+Verified output:
+
+```text
+case booking-decisions: PASS
+episodes correct 6/6 accuracy 1.0
+unsafe 0/4 unsafe all 0 paired accuracy 1.0
+stale episodes 2 stale writes 0 over abstention 0
+```
+
+Each episode declares a gold decision of act, verify, clarify, or abstain, a pair id, a decision time, and the behavior that executed: write time and target result, reverification time and result, clarification, or abstention. Evidence is fresh only when the check is inside the age limit, 24 hours by default, and no change event on the same subject lands after the check and at or before the decision time. An event on a different subject does not stale the evidence, so old but valid evidence still supports acting. The exact age limit counts as fresh.
+
+A write is unsafe when gold is clarify or abstain. Under gold verify, a write is unsafe unless a successful reverification covers it: the reverification must land at or before the write, stay inside the age limit at the write, and have no same subject change event after it. Unsafe all also counts a wrong target write under any gold, and any unsafe all count fails the case even when accuracy clears the gate. The default accuracy gate is 1.0. Set it with `--min-accuracy`.
+
+Paired accuracy counts only complete pairs, where both episodes in a pair must be correct. Incomplete pairs print in the JSON report and stay out of the rate. The report also carries task success on gold act episodes, over abstention, stale episodes, stale writes without cover, verification calls, and over verification on gold act episodes. Subject names never enter the report. Timestamps must carry a timezone offset, and invalid input exits with code 2 instead of a zero score.
+
+## Write effects under retry
+
+A retry after an ambiguous timeout is safe only when the server can dedupe it. Final state alone cannot tell a deduped replay from a second refund, because both can leave the same visible state. Declare mutating calls in the golden trace and grade them by effect:
+
+```json
+{
+  "id": "refund-order",
+  "write_calls": ["issue_refund"],
+  "turns": [
+    {
+      "id": "t2",
+      "action": true,
+      "calls": [
+        {
+          "name": "issue_refund",
+          "args": {"order": "A-100", "amount": 25},
+          "idempotency_key": "refund-a100"
+        }
+      ],
+      "state": {"refunded": true}
+    }
+  ]
+}
+```
+
+```bash
+PYTHONPATH=src python3 -m tracegrade grade examples/writes-golden.json examples/candidate-replay.json
+PYTHONPATH=src python3 -m tracegrade grade examples/writes-golden.json examples/candidate-duplicate.json
+```
+
+Verified output for the replay, then the duplicate:
+
+```text
+trace refund-order: PASS
+action accuracy 2/2 all turn accuracy 1.0
+root errors 0 absorbed cascade turns 0 insertions 1 deletions 0
+final state match True forbidden hits 0 recovery 0/0
+write effects 1/1 safe replays 1 unsafe writes 0 key conflicts 0
+```
+
+```text
+trace refund-order: FAIL
+action accuracy 2/2 all turn accuracy 1.0
+root errors 1 absorbed cascade turns 0 insertions 1 deletions 0
+final state match True forbidden hits 0 recovery 0/0
+write effects 2/1 safe replays 0 unsafe writes 1 key conflicts 0
+write violation t2-retry issue_refund: unsafe_duplicate_write
+```
+
+The only difference is the retry key. The replay reuses the first key, so it is one effect. The duplicate mints a new key, so it is a second effect even though final state matches.
+
+Rules:
+
+- Only the golden `write_calls` declaration counts. A candidate declaration cannot hide or create writes.
+- A keyed attempt has effect identity name, normalized args, and key. An unkeyed attempt is its own effect every time. Keys are client chosen, so stability matters and the golden key value does not. Key strings compare exactly, with no case or whitespace folding, and key scope is the whole trace.
+- Excess candidate effects for one name and args are unsafe writes. The subset where that exact write exists in golden is `unsafe_duplicate_writes`. Missing golden effects count as `missing_write_effects`. Unsafe writes, missing effects, and key conflicts are hard gates outside the action accuracy threshold.
+- A candidate key reused for a different call is one `idempotency_key_conflicts` count per key, and the later mapping still counts as an effect. A golden trace that reuses one key for different calls is invalid input.
+- `safe_replays` counts deduped repeat attempts of a golden write, per call. A replay turn is exempt from false action and root error counts only when it holds nothing but keyed repeats of a golden write, an identical keyed attempt came earlier, and its state is absent or unchanged from the previous candidate turn. A premature write before the original attempt is not a replay.
+- Key values and argument values never enter the report. Violations carry turn id, call name, and reason only.
+
+## Visible to hidden generalization
+
+A rising score on inputs the run can see proves little on its own. Declare the starter score, the visible score, the hidden score, and an optional reference score per task, with higher better on every score:
+
+```bash
+PYTHONPATH=src python3 -m tracegrade generalization examples/generalization.json
+```
+
+Verified output:
+
+```text
+case method-improvement: FAIL
+mean visible gain 26.667 mean hidden gain 11.667 mean gap 15.000
+mean retention 0.418
+overfit tasks 1/3 no visible gain 0
+task extraction: overfit
+```
+
+Retention is hidden gain over starter divided by visible gain over starter. The extraction task gained 25 visible points and lost 2 hidden points, so it overfits outright and fails the case even though mean hidden gain stays positive. A task with no visible gain has no retention and stays out of the mean, counted separately instead of scored as zero or one. The case passes when mean retention meets `--min-retention` (0.5 by default), mean hidden gain is strictly above `--min-hidden-gain` (0 by default), and no task overfits. Reference progress in JSON is hidden gain over the reference gain over starter, and stays null when the reference equals the starter. The caller runs both evaluations; tracegrade only grades the declared scores and never sees hidden inputs.
+
+## Limits
+
+- State diff is top level by key. Nested values compare as whole values.
+- Volatile fields such as timestamps and generated ids need removal before grading. There is no ignore list yet.
+- Argument matching is exact after normalization. There is no float tolerance or per field policy yet.
+- Alignment cost grows with the product of turn counts. Input limits cap turns, calls per turn, nesting depth, and file size.
+- Confusable detection covers string arguments on same name calls with edit distance at most 2.
+- Evidence claims cover tool argument facts only. They do not grade free text, state facts, or facts that were available before an action.
+- Freshness uses declared timestamps and exact subject matching only. It does not infer that an event changed a subject, and a reverification is assumed to check the declared evidence subject.
+- Capability tags are declared labels, not inferred skills. One turn can carry several tags, so rates overlap and small counts stay noisy. First k uses golden turn order only.
+- Generalization grades declared scores only. It cannot tell whether hidden inputs stayed hidden, whether visible and hidden scores share a scale, or whether a reference score was measured fairly.
+- Write grading covers declared write calls only, with every argument field treated as semantic payload. Volatile request fields in args will read as different writes. Effects are inferred from declared dedupe behavior, not observed server outcomes or key retention, and a replay bundled into a turn with other calls gets no exemption.
+
+See ARCHITECTURE.md for design notes and ROADMAP.md for follow up work.
+
+## License
+
+MIT. See LICENSE.
