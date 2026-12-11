@@ -11,6 +11,7 @@ from .core import (
     grade_generalization,
     grade_many,
     grade_trace,
+    input_hash,
     load_evidence_claims,
     load_freshness,
     load_generalization,
@@ -30,6 +31,7 @@ __all__ = [
     "grade_generalization",
     "grade_many",
     "grade_trace",
+    "input_hash",
     "load_evidence_claims",
     "load_freshness",
     "load_generalization",
@@ -37,4 +39,4 @@ __all__ = [
     "parse_freshness",
     "parse_generalization",
 ]
-__version__ = "0.6.0"
+__version__ = "0.7.0"
