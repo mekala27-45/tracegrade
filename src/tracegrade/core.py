@@ -30,6 +30,14 @@ Scoring version 2 definitions
   evidence scoring repeats the rate over the first k tagged turns per
   capability, so a bounded early sample can be compared with the full
   rate before it is trusted for screening. Candidate tags never count.
+- Every grade report carries an input hash over the canonical parsed
+  golden and candidate traces, so a report binds the exact frozen inputs
+  it graded and not only the scoring configuration. Canonical form
+  follows scoring semantics: argument key order and call order inside a
+  turn do not change the hash, while turn order, values, state, and
+  declarations do. Sensitive argument values and idempotency key values
+  are masked before hashing, so the hash cannot act as an oracle for
+  them. A change confined to a masked value does not change the hash.
 - Declared write calls are graded by effect, not by attempt. A repeat with
   the same idempotency key and the same call is one effect and a safe
   replay. A repeat under a new key, or with no key, is a second effect.
@@ -105,6 +113,7 @@ class GradeReport:
     passed: bool
     scoring_version: int
     config_hash: str
+    input_hash: str
     metrics: dict[str, Any]
     aligned: list[dict[str, Any]] = field(default_factory=list)
     insertions: list[dict[str, Any]] = field(default_factory=list)
@@ -120,6 +129,7 @@ class GradeReport:
             "passed": self.passed,
             "scoring_version": self.scoring_version,
             "config_hash": self.config_hash,
+            "input_hash": self.input_hash,
             "metrics": self.metrics,
             "aligned": self.aligned,
             "insertions": self.insertions,
@@ -502,6 +512,99 @@ def _confusable_values(golden: Turn, candidate: Turn) -> list[dict[str, Any]]:
 
 def _ratio(numerator: int, denominator: int) -> float | None:
     return numerator / denominator if denominator else None
+
+
+def _canonical_value(value: Any, key: str | None = None) -> Any:
+    """Canonical JSON form matching scoring normalization.
+
+    Sensitive values are masked before hashing. Booleans and numbers stay
+    distinct, integers and floats with the same value match, and strings
+    get the same trimming and Unicode normalization as scoring.
+    """
+    if key is not None and _is_sensitive(key):
+        return ["masked"]
+    if isinstance(value, str):
+        return ["string", normalize(value)]
+    if isinstance(value, bool):
+        return ["bool", value]
+    if isinstance(value, (int, float)):
+        return ["number", float(value)]
+    if isinstance(value, dict):
+        return [
+            "dict",
+            [
+                [item_key, _canonical_value(item, item_key)]
+                for item_key, item in sorted(value.items())
+            ],
+        ]
+    if isinstance(value, list):
+        return ["list", [_canonical_value(item) for item in value]]
+    return ["null"]
+
+
+def _canonical_trace(trace: Trace) -> dict[str, Any]:
+    turns = []
+    for turn in trace.turns:
+        calls = [
+            {
+                "name": call.name,
+                "args": _canonical_value(call.args),
+                "has_idempotency_key": call.idempotency_key is not None,
+            }
+            for call in turn.calls
+        ]
+        # Calls inside one turn are an unordered multiset in scoring, so
+        # the snapshot form sorts them and keeps duplicates.
+        calls.sort(key=lambda item: json.dumps(item, sort_keys=True))
+        turns.append(
+            {
+                "id": turn.turn_id,
+                "action": turn.action,
+                "correction": turn.correction,
+                "capabilities": sorted(turn.capabilities),
+                "has_state": turn.has_state,
+                "state": _canonical_value(turn.state) if turn.has_state else None,
+                "calls": calls,
+            }
+        )
+    return {
+        "id": trace.trace_id,
+        "forbidden_calls": sorted(trace.forbidden_calls),
+        "write_calls": sorted(trace.write_calls),
+        "turns": turns,
+    }
+
+
+def input_hash(
+    golden: Trace,
+    candidate: Trace,
+    claims: tuple[EvidenceClaim, ...] | list[EvidenceClaim] | None = None,
+) -> str:
+    """Hash the exact frozen inputs a report graded.
+
+    The hash covers the canonical parsed golden and candidate traces and,
+    for evidence grading, the claims in order with sensitive claim values
+    masked. It is a binding record for replay, not a signature: anyone
+    with the inputs can recompute it.
+    """
+    snapshot: dict[str, Any] = {
+        "golden": _canonical_trace(golden),
+        "candidate": _canonical_trace(candidate),
+    }
+    if claims is not None:
+        snapshot["claims"] = [
+            {
+                "id": claim.claim_id,
+                "turn_id": claim.turn_id,
+                "call": claim.call,
+                "argument": claim.argument,
+                "value": _canonical_value(claim.value, claim.argument),
+            }
+            for claim in claims
+        ]
+    payload = json.dumps(snapshot, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
 
 
 def _config_hash(
@@ -982,6 +1085,7 @@ def grade_trace(
             tuple(capabilities),
             capability_first_k,
         ),
+        input_hash=input_hash(golden, candidate),
         metrics=metrics,
         aligned=aligned_rows,
         insertions=insertions,
@@ -1091,6 +1195,7 @@ def grade_evidence(
         "passed": passed,
         "scoring_version": SCORING_VERSION,
         "config_hash": _evidence_config_hash(min_coverage),
+        "input_hash": input_hash(golden, candidate, claims),
         "metrics": {
             "claims": len(claims),
             "verified_claims": verified_claims,
@@ -1144,6 +1249,7 @@ def grade_many(
         "trace_id": golden.trace_id,
         "scoring_version": SCORING_VERSION,
         "config_hash": reports[0].config_hash,
+        "input_hashes": [report.input_hash for report in reports],
         "runs": total,
         "passes": passes,
         "per_run_pass_rate": passes / total,

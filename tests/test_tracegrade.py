@@ -10,6 +10,7 @@ from tracegrade import (
     grade_generalization,
     grade_many,
     grade_trace,
+    input_hash,
     load_evidence_claims,
     load_freshness,
     load_trace,
@@ -831,6 +832,95 @@ class EfficiencyTests(unittest.TestCase):
         golden = trace([action("g1")])
         candidate = trace([{"id": "c1", "action": False, "calls": []}])
         self.assertEqual(grade_trace(golden, candidate).metrics["call_efficiency"], 0.0)
+
+
+class InputHashTests(unittest.TestCase):
+    def test_report_binds_exact_inputs(self):
+        golden = trace([action("g1")])
+        same = trace([action("c1")])
+        changed = trace([action("c1", args={"patient": "Other Person"})])
+        report = grade_trace(golden, same)
+        self.assertEqual(report.input_hash, input_hash(golden, same))
+        self.assertEqual(len(report.input_hash), 64)
+        self.assertEqual(report.to_dict()["input_hash"], report.input_hash)
+        self.assertNotEqual(report.input_hash, grade_trace(golden, changed).input_hash)
+        self.assertEqual(
+            report.config_hash, grade_trace(golden, changed).config_hash
+        )
+
+    def test_canonical_form_matches_scoring_semantics(self):
+        golden = trace([{
+            "id": "g1", "action": True,
+            "calls": [
+                {"name": "book", "args": {"patient": " Maya Rao ", "seats": 2}},
+                {"name": "lookup", "args": {}},
+            ],
+        }])
+        reordered = trace([{
+            "id": "g1", "action": True,
+            "calls": [
+                {"name": "lookup", "args": {}},
+                {"name": "book", "args": {"seats": 2.0, "patient": "Maya Rao"}},
+            ],
+        }])
+        self.assertEqual(input_hash(golden, golden), input_hash(reordered, reordered))
+
+    def test_turn_order_and_state_change_hash(self):
+        golden = trace([action("g1"), action("g2", name="lookup")])
+        swapped = trace([action("g2", name="lookup"), action("g1")])
+        stated = trace([action("g1", state={"booked": True}),
+                        action("g2", name="lookup")])
+        self.assertNotEqual(input_hash(golden, golden), input_hash(swapped, golden))
+        self.assertNotEqual(input_hash(golden, golden), input_hash(stated, golden))
+
+    def test_sensitive_values_and_keys_are_masked(self):
+        def with_secret(secret, key):
+            return trace([{
+                "id": "g1", "action": True,
+                "calls": [{
+                    "name": "book",
+                    "args": {"patient": "Maya Rao", "api_key": secret},
+                    "idempotency_key": key,
+                }],
+            }])
+        first = with_secret("secret-one", "key-one")
+        second = with_secret("secret-two", "key-two")
+        self.assertEqual(input_hash(first, first), input_hash(second, second))
+        report = grade_trace(first, first).to_dict()
+        self.assertNotIn("secret-one", json.dumps(report))
+        self.assertNotIn("key-one", json.dumps(report))
+
+    def test_key_presence_still_changes_hash(self):
+        keyed = trace([{
+            "id": "g1", "action": True,
+            "calls": [{"name": "book", "args": {}, "idempotency_key": "k1"}],
+        }])
+        unkeyed = trace([{
+            "id": "g1", "action": True,
+            "calls": [{"name": "book", "args": {}}],
+        }])
+        self.assertNotEqual(input_hash(keyed, keyed), input_hash(unkeyed, unkeyed))
+
+    def test_repeat_and_evidence_reports_carry_hashes(self):
+        golden = trace([action("g1")])
+        first = trace([action("c1")])
+        second = trace([action("c1", args={"patient": "Other Person"})])
+        result = grade_many(golden, [first, second])
+        self.assertEqual(
+            result["input_hashes"],
+            [input_hash(golden, first), input_hash(golden, second)],
+        )
+        self.assertNotEqual(result["input_hashes"][0], result["input_hashes"][1])
+        evidence = grade_evidence(golden, first, claims(claim("e1")))
+        self.assertEqual(
+            evidence["input_hash"],
+            input_hash(golden, first, claims(claim("e1"))),
+        )
+        changed_claim = grade_evidence(
+            golden, first, claims(claim("e1", value="Other Person"))
+        )
+        self.assertNotEqual(evidence["input_hash"], changed_claim["input_hash"])
+
 
 
 if __name__ == "__main__":

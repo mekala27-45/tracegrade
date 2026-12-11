@@ -69,6 +69,7 @@ def build_parser() -> argparse.ArgumentParser:
 def _print_summary(report: dict) -> None:
     metrics = report["metrics"]
     print(f"trace {report['trace_id']}: {'PASS' if report['passed'] else 'FAIL'}")
+    print(f"input hash {report['input_hash']}")
     print(
         "action accuracy "
         f"{metrics['action_passed']}/{metrics['action_turns']} "

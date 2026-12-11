@@ -40,6 +40,7 @@ Verified demo output for the first command:
 
 ```text
 trace schedule-visit: FAIL
+input hash aff05cb38f0128b762552565a599ad8bc221ce95327764a11eba0607673cc0c9
 action accuracy 3/4 all turn accuracy 0.5
 root errors 1 absorbed cascade turns 2 insertions 0 deletions 0
 final state match True forbidden hits 0 recovery 1/1
@@ -90,7 +91,7 @@ Golden and candidate traces use the same format. Candidate turn ids do not need 
 - Penalty absorption applies only to state errors. A later turn is absorbed when its calls match exactly and every wrong state key was already wrong in the previous aligned turn. A new wrong key or a call error starts a new root error.
 - Normalization trims outer whitespace and applies Unicode NFC to strings. Case stays exact, so identifiers and codes do not fold. Booleans never equal numbers. Integer and float values with the same numeric value match. Missing, null, empty string, and empty list stay distinct.
 - A trace passes when action accuracy meets the threshold, final state matches, no false action turn appears on a golden no action turn, and no forbidden call appears. Set the threshold with `--pass-action-accuracy`.
-- Every report carries the scoring version and a configuration hash.
+- Every report carries the scoring version, a configuration hash, and an input hash binding the exact golden and candidate traces graded.
 
 ## Capability diagnosis
 
@@ -112,6 +113,12 @@ Capability scores are diagnostics only. They never change the pass gate, because
 Correct output can still cost too many tool calls. Every grade report counts golden calls and candidate calls, excess calls over golden, and redundant calls. A call is redundant when the same normalized call already appeared at least as many times as it appears in golden, so a repeat the task needs is never counted as waste. A keyed write replay under the same key is excluded because it is one effect. Call efficiency is golden calls over candidate calls, capped at 1, so doing less work never scores above exact.
 
 These metrics are diagnostics only and never change the pass gate. Extra exploration can be valid on a task whose golden trace is one valid path, so efficiency belongs beside accuracy in a report, not inside the gate.
+
+## Frozen input binding
+
+A configuration hash proves how a run was graded. It does not prove what was graded. Every grade report also carries `input_hash`, a SHA-256 hash over the canonical parsed golden and candidate traces, and evidence reports fold the claims in as well. Repeat reports list one hash per run. Replaying the same frozen inputs reproduces the same hash, so a stored report can be tied back to the exact snapshot that produced it.
+
+Canonical form follows scoring semantics. Argument key order, call order inside a turn, outer string whitespace, and integer versus float spelling do not change the hash. Turn order, argument values, state, capability tags, and forbidden or write declarations do. Sensitive argument values and idempotency key values are masked before hashing, so the hash cannot act as an oracle for them. The trade is explicit: a change confined to a masked value does not change the hash, and key presence still counts even though the key value does not. The hash is a binding record, not a signature. Anyone holding the inputs can recompute it.
 
 ## Repeat runs
 
@@ -287,6 +294,7 @@ Retention is hidden gain over starter divided by visible gain over starter. The 
 - Freshness uses declared timestamps and exact subject matching only. It does not infer that an event changed a subject, and a reverification is assumed to check the declared evidence subject.
 - Capability tags are declared labels, not inferred skills. One turn can carry several tags, so rates overlap and small counts stay noisy. First k uses golden turn order only.
 - Generalization grades declared scores only. It cannot tell whether hidden inputs stayed hidden, whether visible and hidden scores share a scale, or whether a reference score was measured fairly.
+- The input hash binds canonical parsed traces, not raw file bytes. Formatting only edits keep the same hash, and masked sensitive or key values can change without moving it.
 - Write grading covers declared write calls only, with every argument field treated as semantic payload. Volatile request fields in args will read as different writes. Effects are inferred from declared dedupe behavior, not observed server outcomes or key retention, and a replay bundled into a turn with other calls gets no exemption.
 
 See ARCHITECTURE.md for design notes and ROADMAP.md for follow up work.
