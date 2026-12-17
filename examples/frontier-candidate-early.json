@@ -1,0 +1,56 @@
+{
+  "id": "discover-booking-tools-run-3",
+  "turns": [
+    {
+      "action": true,
+      "calls": [
+        {
+          "args": {
+            "patient": "Maya Rao",
+            "time": "10:00"
+          },
+          "name": "confirm_booking"
+        }
+      ],
+      "id": "t1"
+    },
+    {
+      "action": true,
+      "calls": [
+        {
+          "args": {
+            "clinic": "north",
+            "date": "2026-12-18"
+          },
+          "name": "search_slots"
+        }
+      ],
+      "id": "t2"
+    },
+    {
+      "action": true,
+      "calls": [
+        {
+          "args": {
+            "patient": "Maya Rao",
+            "time": "10:00"
+          },
+          "name": "book_slot"
+        }
+      ],
+      "id": "t3"
+    },
+    {
+      "action": true,
+      "calls": [
+        {
+          "args": {
+            "patient": "Maya Rao"
+          },
+          "name": "send_reminder"
+        }
+      ],
+      "id": "t4"
+    }
+  ]
+}

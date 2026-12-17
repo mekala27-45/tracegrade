@@ -54,6 +54,14 @@ Scoring version 2 definitions
   counts golden tools reached on the frontier. Recovery counts an
   off-frontier jump whose missing prerequisites are all selected in
   later turns.
+- Repeat grading aggregates the frontier diagnostics across runs. A
+  frontier clean run is a declared run with at least one selection and
+  no off-frontier selection. Clean counts, clean at least once, and
+  clean all sit beside the pass aggregates and never change them. Off
+  frontier stability keys a selection by call, reasons, and missing
+  prerequisites, ignoring turn ids, so the same jump in different runs
+  reads as one recurring signature. Runs with no frontier declaration
+  stay out of every frontier denominator and report null rates.
 """
 
 from __future__ import annotations
@@ -1517,6 +1525,229 @@ def wilson_interval(successes: int, total: int, z: float = 1.959963984540054) ->
     return (max(0.0, centre - margin), min(1.0, centre + margin))
 
 
+def _frontier_repeat_analysis(reports: list[GradeReport]) -> dict[str, Any]:
+    """Aggregate frontier diagnostics across repeat runs.
+
+    Only declared runs enter frontier denominators. A golden graph
+    declares every run. Exposure only grading can declare some runs and
+    not others, and an undeclared run is neither clean nor dirty, so it
+    stays out instead of diluting the rates. A frontier clean run made
+    at least one selection and no off-frontier selection, so an empty
+    run never counts as clean. Mean rates average per run rates with
+    equal weight per run. Pooled rates divide total on frontier
+    selections by total selections, so longer runs weigh more. Both
+    print because they answer different questions.
+
+    Off frontier stability keys each selection by call, reasons, and
+    missing prerequisites. Turn ids stay out, since ids differ across
+    runs even when the jump is the same. A signature is persistent when
+    it appears in every declared run and at least two runs were
+    declared, intermittent when it recurs in some but not all declared
+    runs, and single run when it appears once. Mean pairwise Jaccard
+    compares the signature sets of every pair of declared runs, with
+    two empty sets scoring 1, and stays null below two declared runs
+    where stability is undefined. Everything here is diagnostic and
+    never changes the pass aggregates or the exit code.
+    """
+    per_run: list[dict[str, Any]] = []
+    signature_stats: dict[tuple[str, tuple[str, ...], tuple[str, ...]], dict[str, Any]] = {}
+    tool_stats: dict[str, dict[str, Any]] = {}
+    signature_sets: list[set[tuple[str, tuple[str, ...], tuple[str, ...]]]] = []
+    declared_runs = 0
+    clean_runs = 0
+    selections = 0
+    on_frontier = 0
+    off_frontier = 0
+    gap_selections = 0
+    recoverable_jumps = 0
+    recovered_jumps = 0
+    rates: list[float] = []
+    coverages: list[float] = []
+
+    for index, report in enumerate(reports, start=1):
+        frontier = report.metrics["frontier"]
+        declared = bool(frontier["declared"])
+        clean = (
+            declared
+            and frontier["selections"] > 0
+            and frontier["off_frontier_selections"] == 0
+        )
+        per_run.append(
+            {
+                "run": index,
+                "declared": declared,
+                "selections": frontier["selections"],
+                "on_frontier_selections": frontier["on_frontier_selections"],
+                "on_frontier_selection_rate": frontier[
+                    "on_frontier_selection_rate"
+                ],
+                "off_frontier_selections": frontier["off_frontier_selections"],
+                "prerequisite_gap_selections": frontier[
+                    "prerequisite_gap_selections"
+                ],
+                "frontier_coverage": frontier["frontier_coverage"],
+                "frontier_recovery_rate": frontier["frontier_recovery_rate"],
+                "frontier_clean": clean if declared else None,
+            }
+        )
+        if not declared:
+            continue
+        declared_runs += 1
+        clean_runs += int(clean)
+        selections += frontier["selections"]
+        on_frontier += frontier["on_frontier_selections"]
+        off_frontier += frontier["off_frontier_selections"]
+        gap_selections += frontier["prerequisite_gap_selections"]
+        recoverable_jumps += frontier["recoverable_jumps"]
+        recovered_jumps += frontier["recovered_jumps"]
+        if frontier["on_frontier_selection_rate"] is not None:
+            rates.append(frontier["on_frontier_selection_rate"])
+        if frontier["frontier_coverage"] is not None:
+            coverages.append(frontier["frontier_coverage"])
+        run_signatures: set[tuple[str, tuple[str, ...], tuple[str, ...]]] = set()
+        run_tools: set[str] = set()
+        for item in report.off_frontier_selections:
+            signature = (
+                item["call"],
+                tuple(item["reasons"]),
+                tuple(item["missing_prerequisites"]),
+            )
+            run_signatures.add(signature)
+            run_tools.add(item["call"])
+            row = signature_stats.setdefault(
+                signature, {"occurrences": 0, "runs_present": 0}
+            )
+            row["occurrences"] += 1
+            tool_row = tool_stats.setdefault(
+                item["call"], {"occurrences": 0, "runs_present": 0}
+            )
+            tool_row["occurrences"] += 1
+        for signature in run_signatures:
+            signature_stats[signature]["runs_present"] += 1
+        for tool in run_tools:
+            tool_stats[tool]["runs_present"] += 1
+        signature_sets.append(run_signatures)
+
+    def _mean(values: list[float]) -> float | None:
+        return sum(values) / len(values) if values else None
+
+    if declared_runs:
+        low, high = wilson_interval(clean_runs, declared_runs)
+        clean_wilson: list[float] | None = [low, high]
+        clean_at_least_once: bool | None = clean_runs > 0
+        clean_at_least_once_interval: list[float] | None = [
+            1.0 - (1.0 - low) ** declared_runs,
+            1.0 - (1.0 - high) ** declared_runs,
+        ]
+        clean_all: bool | None = clean_runs == declared_runs
+        clean_all_interval: list[float] | None = [
+            low**declared_runs,
+            high**declared_runs,
+        ]
+    else:
+        clean_wilson = None
+        clean_at_least_once = None
+        clean_at_least_once_interval = None
+        clean_all = None
+        clean_all_interval = None
+
+    signatures: list[dict[str, Any]] = []
+    for (call, reasons, missing), row in signature_stats.items():
+        signatures.append(
+            {
+                "call": call,
+                "reasons": list(reasons),
+                "missing_prerequisites": list(missing),
+                "occurrences": row["occurrences"],
+                "runs_present": row["runs_present"],
+                "run_prevalence": _ratio(row["runs_present"], declared_runs),
+                "persistent": declared_runs >= 2
+                and row["runs_present"] == declared_runs,
+            }
+        )
+    signatures.sort(
+        key=lambda row: (
+            -row["runs_present"],
+            -row["occurrences"],
+            row["call"],
+            row["reasons"],
+            row["missing_prerequisites"],
+        )
+    )
+    tools: list[dict[str, Any]] = [
+        {
+            "call": call,
+            "occurrences": row["occurrences"],
+            "runs_present": row["runs_present"],
+            "run_prevalence": _ratio(row["runs_present"], declared_runs),
+            "persistent": declared_runs >= 2
+            and row["runs_present"] == declared_runs,
+        }
+        for call, row in tool_stats.items()
+    ]
+    tools.sort(
+        key=lambda row: (-row["runs_present"], -row["occurrences"], row["call"])
+    )
+
+    jaccards: list[float] = []
+    for left in range(len(signature_sets)):
+        for right in range(left + 1, len(signature_sets)):
+            union = signature_sets[left] | signature_sets[right]
+            jaccards.append(
+                len(signature_sets[left] & signature_sets[right]) / len(union)
+                if union
+                else 1.0
+            )
+
+    return {
+        "declared": declared_runs > 0,
+        "runs": len(reports),
+        "declared_runs": declared_runs,
+        "undeclared_runs": len(reports) - declared_runs,
+        "per_run": per_run,
+        "selections": selections,
+        "on_frontier_selections": on_frontier,
+        "off_frontier_selections": off_frontier,
+        "prerequisite_gap_selections": gap_selections,
+        "pooled_on_frontier_selection_rate": _ratio(on_frontier, selections),
+        "mean_on_frontier_selection_rate": _mean(rates),
+        "min_on_frontier_selection_rate": min(rates) if rates else None,
+        "max_on_frontier_selection_rate": max(rates) if rates else None,
+        "mean_frontier_coverage": _mean(coverages),
+        "min_frontier_coverage": min(coverages) if coverages else None,
+        "max_frontier_coverage": max(coverages) if coverages else None,
+        "recoverable_jumps": recoverable_jumps,
+        "recovered_jumps": recovered_jumps,
+        "pooled_frontier_recovery_rate": _ratio(
+            recovered_jumps, recoverable_jumps
+        ),
+        "frontier_clean_runs": clean_runs,
+        "frontier_clean_rate": _ratio(clean_runs, declared_runs),
+        "frontier_clean_wilson_95": clean_wilson,
+        "frontier_clean_at_least_once_observed": clean_at_least_once,
+        "frontier_clean_at_least_once_interval": clean_at_least_once_interval,
+        "frontier_clean_all_observed": clean_all,
+        "frontier_clean_all_interval": clean_all_interval,
+        "off_frontier_stability": {
+            "distinct_signatures": len(signatures),
+            "persistent_signatures": sum(
+                1 for row in signatures if row["persistent"]
+            ),
+            "intermittent_signatures": sum(
+                1
+                for row in signatures
+                if 2 <= row["runs_present"] < declared_runs
+            ),
+            "single_run_signatures": sum(
+                1 for row in signatures if row["runs_present"] == 1
+            ),
+            "mean_pairwise_jaccard": _mean(jaccards),
+            "signatures": signatures,
+            "tools": tools,
+        },
+    }
+
+
 def grade_many(
     golden: Trace,
     candidates: list[Trace],
@@ -1528,7 +1759,8 @@ def grade_many(
     The Wilson interval covers the per run pass probability. Endpoints are
     transformed for pass at least once and pass all under an independence
     assumption, which the output states plainly. Shared seeds, cache, or
-    state across runs break that assumption.
+    state across runs break that assumption. The frontier block repeats
+    the same treatment for frontier clean runs as a diagnostic only.
     """
     if not candidates:
         raise TraceError("at least one candidate trace is required")
@@ -1556,6 +1788,7 @@ def grade_many(
             "Transformed intervals assume independent runs. Shared seeds, cache, "
             "or state break that assumption."
         ),
+        "frontier": _frontier_repeat_analysis(reports),
         "reports": [report.to_dict() for report in reports],
     }
 
