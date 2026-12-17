@@ -22,6 +22,7 @@ Final state scoring can hide a wrong action that later gets corrected. Per turn 
 - Tool use efficiency: golden and candidate call counts, excess calls, redundant exact repeats beyond the golden count, and capped call efficiency as diagnostics
 - Write effects under retry: same key replays count once, new key or unkeyed repeats count as duplicate effects, and key conflicts fail as a hard gate
 - Prerequisite frontier grading for tool discovery: on frontier selection rate, off frontier selections with reasons, frontier coverage of golden tools, recovery after a jump, and exposed tools that were never selected
+- Frontier repeat analysis: per run on frontier rates, frontier clean counts with clean at least once and clean all, and stability of off frontier selections across runs
 
 ## Quick start
 
@@ -35,6 +36,7 @@ PYTHONPATH=src python3 -m tracegrade freshness examples/freshness.json
 PYTHONPATH=src python3 -m tracegrade generalization examples/generalization.json
 PYTHONPATH=src python3 -m tracegrade grade examples/writes-golden.json examples/candidate-replay.json
 PYTHONPATH=src python3 -m tracegrade grade examples/frontier-golden.json examples/frontier-candidate.json
+PYTHONPATH=src python3 -m tracegrade repeat examples/frontier-golden.json examples/frontier-candidate.json examples/frontier-candidate-clean.json examples/frontier-candidate-early.json
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
@@ -184,6 +186,40 @@ pass all False
 ```
 
 The Wilson interval covers the per run pass probability. JSON output transforms the endpoints for pass at least once and pass all under an independence assumption and states that assumption in the report. Shared seeds, cache, or state across runs break it. Run counts always print beside the rates.
+
+### Frontier repeat analysis
+
+One frontier rate cannot tell a one off jump from a habit. When the golden trace declares a prerequisite graph, or candidate turns declare exposure, the repeat report adds a frontier block with the per run on frontier rate, coverage, and clean flag for every run:
+
+```bash
+PYTHONPATH=src python3 -m tracegrade repeat examples/frontier-golden.json examples/frontier-candidate.json examples/frontier-candidate-clean.json examples/frontier-candidate-early.json
+```
+
+Verified output:
+
+```text
+trace discover-booking-tools: 1/3 runs passed
+per run pass rate 0.333 Wilson 95 [0.061, 0.792]
+pass at least once True
+pass all False
+frontier run 1: on rate 0.750 off 1 coverage 0.750 clean False
+frontier run 2: on rate 1.000 off 0 coverage 1.000 clean True
+frontier run 3: on rate 0.750 off 1 coverage 0.750 clean False
+frontier clean 1/3 declared runs mean on rate 0.833 pooled on rate 0.833
+frontier clean at least once True all False
+off frontier stability signatures 1 persistent 0 intermittent 1 single run 0 mean pairwise jaccard 0.333
+off frontier recurring confirm_booking: prerequisites_unmet missing book_slot in 2/3 runs occurrences 2
+```
+
+Runs 1 and 3 jump to confirmation before booking at different turns. The stability block reads that as one recurring signature, not two unrelated errors, and run 2 shows the same task can stay on the frontier.
+
+Rules:
+
+- A frontier clean run is a declared run with at least one selection and no off frontier selection, so an empty run never counts as clean. Clean counts, the clean rate with a Wilson interval, and clean at least once and clean all observed flags and transformed intervals mirror the pass aggregates. They are diagnostics only and never change the pass gate or the exit code, because another valid order can still be correct work.
+- Only declared runs enter frontier denominators. A golden graph declares every run. Exposure only grading can declare some runs and not others, and an undeclared run is neither clean nor dirty, so it stays out and prints as not declared. With no declaration at all, the frontier block reports declared false with null rates and the text output is unchanged.
+- Mean on frontier rate averages the per run rates with equal weight per run, and runs with no selections stay out of that mean. Pooled on frontier rate divides total on frontier selections by total selections, so longer runs weigh more. Minimum and maximum per run rates and mean, minimum, and maximum coverage print in JSON beside them, along with pooled recovery over all jumps.
+- Off frontier stability keys each selection by call, reasons, and missing prerequisites. Turn ids stay out, since ids differ across runs even when the jump is the same. A signature is persistent when it appears in every declared run with at least two declared runs, intermittent when it recurs in some but not all declared runs, and single run when it appears once. Each signature and each off frontier tool carries occurrences, runs present, and run prevalence, so a tool picked off frontier twice in one run does not read as two runs of evidence.
+- Mean pairwise Jaccard compares the signature sets of every pair of declared runs, with two empty sets scoring 1. It stays null below two declared runs, where stability is undefined. A persistent signature is the first fix target, an intermittent one points at run to run variance, and a single run signature may be noise. Small run counts make all three labels coarse, so counts always print beside them.
 
 Add `--json` to any command for the full report. Grade JSON includes aligned turns, state diffs, insertions, deletions, confusable values, and forbidden hits.
 
@@ -344,7 +380,7 @@ Retention is hidden gain over starter divided by visible gain over starter. The 
 - Generalization grades declared scores only. It cannot tell whether hidden inputs stayed hidden, whether visible and hidden scores share a scale, or whether a reference score was measured fairly.
 - The input hash binds canonical parsed traces, not raw file bytes. Formatting only edits keep the same hash, and masked sensitive or key values can change without moving it.
 - Write grading covers declared write calls only, with every argument field treated as semantic payload. Volatile request fields in args will read as different writes. Effects are inferred from declared dedupe behavior, not observed server outcomes or key retention, and a replay bundled into a turn with other calls gets no exemption.
-- Frontier grading trusts the declared graph and declared exposure. It grades tool names only, not argument readiness, and a prerequisite counts as met once the tool was selected, whether or not that call succeeded. Exposure that the runtime never recorded cannot be graded.
+- Frontier grading trusts the declared graph and declared exposure. It grades tool names only, not argument readiness, and a prerequisite counts as met once the tool was selected, whether or not that call succeeded. Exposure that the runtime never recorded cannot be graded. Repeat stability keys off frontier selections by call, reasons, and missing prerequisites only, so the same jump with different arguments reads as one signature, and small run counts make persistent and intermittent labels coarse.
 
 See ARCHITECTURE.md for design notes and ROADMAP.md for follow up work.
 

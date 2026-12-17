@@ -1121,6 +1121,280 @@ class FrontierTests(unittest.TestCase):
         )
 
 
+class FrontierRepeatTests(unittest.TestCase):
+    def example_result(self):
+        golden = load_trace(ROOT / "examples" / "frontier-golden.json")
+        candidates = [
+            load_trace(ROOT / "examples" / name)
+            for name in (
+                "frontier-candidate.json",
+                "frontier-candidate-clean.json",
+                "frontier-candidate-early.json",
+            )
+        ]
+        return grade_many(golden, candidates)
+
+    def test_example_repeat_frontier_aggregates(self):
+        result = self.example_result()
+        frontier = result["frontier"]
+        self.assertTrue(frontier["declared"])
+        self.assertEqual(frontier["declared_runs"], 3)
+        self.assertEqual(frontier["undeclared_runs"], 0)
+        self.assertEqual(
+            [row["on_frontier_selection_rate"] for row in frontier["per_run"]],
+            [0.75, 1.0, 0.75],
+        )
+        self.assertEqual(
+            [row["frontier_clean"] for row in frontier["per_run"]],
+            [False, True, False],
+        )
+        self.assertEqual(frontier["frontier_clean_runs"], 1)
+        self.assertAlmostEqual(frontier["frontier_clean_rate"], 1 / 3)
+        self.assertTrue(frontier["frontier_clean_at_least_once_observed"])
+        self.assertFalse(frontier["frontier_clean_all_observed"])
+        self.assertAlmostEqual(frontier["mean_on_frontier_selection_rate"], 5 / 6)
+        self.assertAlmostEqual(
+            frontier["pooled_on_frontier_selection_rate"], 10 / 12
+        )
+        self.assertEqual(frontier["min_on_frontier_selection_rate"], 0.75)
+        self.assertEqual(frontier["max_on_frontier_selection_rate"], 1.0)
+        self.assertAlmostEqual(frontier["mean_frontier_coverage"], 5 / 6)
+        self.assertEqual(frontier["pooled_frontier_recovery_rate"], 1.0)
+        low, high = frontier["frontier_clean_wilson_95"]
+        self.assertLess(low, 1 / 3)
+        self.assertGreater(high, 1 / 3)
+        at_least_once = frontier["frontier_clean_at_least_once_interval"]
+        clean_all = frontier["frontier_clean_all_interval"]
+        self.assertGreaterEqual(at_least_once[0], low)
+        self.assertLessEqual(clean_all[1], high)
+        json.dumps(result)
+
+    def test_off_frontier_stability_ignores_turn_ids(self):
+        frontier = self.example_result()["frontier"]
+        stability = frontier["off_frontier_stability"]
+        self.assertEqual(stability["distinct_signatures"], 1)
+        self.assertEqual(stability["persistent_signatures"], 0)
+        self.assertEqual(stability["intermittent_signatures"], 1)
+        self.assertEqual(stability["single_run_signatures"], 0)
+        self.assertAlmostEqual(stability["mean_pairwise_jaccard"], 1 / 3)
+        self.assertEqual(
+            stability["signatures"],
+            [{
+                "call": "confirm_booking",
+                "reasons": ["prerequisites_unmet"],
+                "missing_prerequisites": ["book_slot"],
+                "occurrences": 2,
+                "runs_present": 2,
+                "run_prevalence": 2 / 3,
+                "persistent": False,
+            }],
+        )
+        self.assertEqual(stability["tools"][0]["call"], "confirm_booking")
+        self.assertEqual(stability["tools"][0]["runs_present"], 2)
+
+    def test_persistent_signature_and_no_clean_run(self):
+        golden = load_trace(ROOT / "examples" / "frontier-golden.json")
+        jump = load_trace(ROOT / "examples" / "frontier-candidate.json")
+        early = load_trace(ROOT / "examples" / "frontier-candidate-early.json")
+        frontier = grade_many(golden, [jump, early])["frontier"]
+        self.assertEqual(frontier["frontier_clean_runs"], 0)
+        self.assertFalse(frontier["frontier_clean_at_least_once_observed"])
+        self.assertFalse(frontier["frontier_clean_all_observed"])
+        stability = frontier["off_frontier_stability"]
+        self.assertEqual(stability["persistent_signatures"], 1)
+        self.assertTrue(stability["signatures"][0]["persistent"])
+        self.assertEqual(stability["mean_pairwise_jaccard"], 1.0)
+
+    def test_all_clean_runs(self):
+        clean = frontier_trace([
+            tool_turn("c1", "search"), tool_turn("c2", "book"),
+            tool_turn("c3", "confirm"),
+        ])
+        frontier = grade_many(chain_golden(), [clean, clean])["frontier"]
+        self.assertEqual(frontier["frontier_clean_runs"], 2)
+        self.assertEqual(frontier["frontier_clean_rate"], 1.0)
+        self.assertTrue(frontier["frontier_clean_at_least_once_observed"])
+        self.assertTrue(frontier["frontier_clean_all_observed"])
+        stability = frontier["off_frontier_stability"]
+        self.assertEqual(stability["distinct_signatures"], 0)
+        self.assertEqual(stability["mean_pairwise_jaccard"], 1.0)
+
+    def test_no_declaration_stays_backward_compatible(self):
+        golden = load_trace(ROOT / "examples" / "golden.json")
+        candidates = [
+            load_trace(ROOT / "examples" / "candidate.json"),
+            load_trace(ROOT / "examples" / "candidate-pass.json"),
+        ]
+        result = grade_many(golden, candidates)
+        frontier = result["frontier"]
+        self.assertFalse(frontier["declared"])
+        self.assertEqual(frontier["declared_runs"], 0)
+        self.assertEqual(frontier["undeclared_runs"], 2)
+        self.assertEqual(
+            [row["frontier_clean"] for row in frontier["per_run"]],
+            [None, None],
+        )
+        self.assertIsNone(frontier["mean_on_frontier_selection_rate"])
+        self.assertIsNone(frontier["pooled_on_frontier_selection_rate"])
+        self.assertIsNone(frontier["frontier_clean_rate"])
+        self.assertIsNone(frontier["frontier_clean_wilson_95"])
+        self.assertIsNone(frontier["frontier_clean_at_least_once_observed"])
+        self.assertIsNone(frontier["frontier_clean_all_observed"])
+        stability = frontier["off_frontier_stability"]
+        self.assertEqual(stability["signatures"], [])
+        self.assertIsNone(stability["mean_pairwise_jaccard"])
+        self.assertEqual(result["passes"], 1)
+
+    def test_mixed_exposure_declaration_uses_declared_denominator(self):
+        golden = frontier_trace(
+            [tool_turn("g1", "search"), tool_turn("g2", "book")]
+        )
+        exposed_clean = frontier_trace([
+            tool_turn("c1", "search", exposed=["search", "book"]),
+            tool_turn("c2", "book"),
+        ])
+        undeclared = frontier_trace([
+            tool_turn("c1", "search"), tool_turn("c2", "book"),
+        ])
+        exposed_dirty = frontier_trace([
+            tool_turn("c1", "search", exposed=[]),
+            tool_turn("c2", "book", exposed=["book"]),
+        ])
+        frontier = grade_many(
+            golden, [exposed_clean, undeclared, exposed_dirty]
+        )["frontier"]
+        self.assertEqual(frontier["declared_runs"], 2)
+        self.assertEqual(frontier["undeclared_runs"], 1)
+        self.assertEqual(
+            [row["frontier_clean"] for row in frontier["per_run"]],
+            [True, None, False],
+        )
+        self.assertEqual(frontier["frontier_clean_rate"], 0.5)
+        self.assertTrue(frontier["frontier_clean_at_least_once_observed"])
+        self.assertFalse(frontier["frontier_clean_all_observed"])
+
+    def test_empty_run_is_not_frontier_clean(self):
+        empty = frontier_trace([tool_turn("c1")])
+        clean = frontier_trace([
+            tool_turn("c1", "search"), tool_turn("c2", "book"),
+            tool_turn("c3", "confirm"),
+        ])
+        frontier = grade_many(chain_golden(), [empty, clean])["frontier"]
+        self.assertEqual(
+            [row["frontier_clean"] for row in frontier["per_run"]],
+            [False, True],
+        )
+        self.assertIsNone(frontier["per_run"][0]["on_frontier_selection_rate"])
+        self.assertEqual(frontier["mean_on_frontier_selection_rate"], 1.0)
+        self.assertEqual(frontier["pooled_on_frontier_selection_rate"], 1.0)
+        self.assertEqual(frontier["mean_frontier_coverage"], 0.5)
+        self.assertEqual(frontier["min_frontier_coverage"], 0.0)
+
+    def test_mean_and_pooled_rates_differ_by_run_length(self):
+        short = frontier_trace([tool_turn("c1", "search")])
+        long = frontier_trace([
+            tool_turn("c1", "search"), tool_turn("c2", "confirm"),
+            tool_turn("c3", "mystery"), tool_turn("c4", "book"),
+        ])
+        frontier = grade_many(chain_golden(), [short, long])["frontier"]
+        self.assertEqual(frontier["mean_on_frontier_selection_rate"], 0.75)
+        self.assertAlmostEqual(
+            frontier["pooled_on_frontier_selection_rate"], 3 / 5
+        )
+        self.assertEqual(frontier["selections"], 5)
+        self.assertEqual(frontier["off_frontier_selections"], 2)
+        stability = frontier["off_frontier_stability"]
+        self.assertEqual(stability["distinct_signatures"], 2)
+        self.assertEqual(stability["single_run_signatures"], 2)
+        self.assertEqual(stability["mean_pairwise_jaccard"], 0.0)
+        self.assertEqual(
+            [row["call"] for row in stability["signatures"]],
+            ["confirm", "mystery"],
+        )
+
+    def test_tool_occurrences_can_exceed_runs_present(self):
+        twice = frontier_trace([
+            tool_turn("c1", "confirm"), tool_turn("c2", "confirm"),
+        ])
+        once = frontier_trace([tool_turn("c1", "confirm")])
+        frontier = grade_many(chain_golden(), [twice, once])["frontier"]
+        stability = frontier["off_frontier_stability"]
+        tool = stability["tools"][0]
+        self.assertEqual(tool["call"], "confirm")
+        self.assertEqual(tool["occurrences"], 3)
+        self.assertEqual(tool["runs_present"], 2)
+        self.assertTrue(tool["persistent"])
+        self.assertEqual(frontier["pooled_frontier_recovery_rate"], 0.0)
+
+    def test_single_declared_run_has_no_stability_rate(self):
+        jump = frontier_trace([tool_turn("c1", "confirm")])
+        frontier = grade_many(chain_golden(), [jump])["frontier"]
+        stability = frontier["off_frontier_stability"]
+        self.assertIsNone(stability["mean_pairwise_jaccard"])
+        self.assertEqual(stability["persistent_signatures"], 0)
+        self.assertEqual(stability["single_run_signatures"], 1)
+        self.assertFalse(stability["signatures"][0]["persistent"])
+        self.assertFalse(frontier["frontier_clean_at_least_once_observed"])
+        self.assertFalse(frontier["frontier_clean_all_observed"])
+
+    def test_frontier_repeat_is_diagnostic_only(self):
+        golden = frontier_trace(
+            [tool_turn("g1", "search"), tool_turn("g2", "book")],
+            {"book": ["search"]},
+        )
+        candidate = frontier_trace([
+            tool_turn("c1", "search", exposed=["search"]),
+            tool_turn("c2", "book", exposed=[]),
+        ])
+        result = grade_many(golden, [candidate, candidate])
+        self.assertTrue(result["pass_all_observed"])
+        self.assertEqual(result["frontier"]["frontier_clean_runs"], 0)
+        self.assertFalse(result["frontier"]["frontier_clean_all_observed"])
+
+    def test_cli_repeat_prints_frontier_summary(self):
+        import contextlib
+        import io
+
+        from tracegrade.cli import main
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main([
+                "repeat",
+                str(ROOT / "examples" / "frontier-golden.json"),
+                str(ROOT / "examples" / "frontier-candidate.json"),
+                str(ROOT / "examples" / "frontier-candidate-clean.json"),
+                str(ROOT / "examples" / "frontier-candidate-early.json"),
+            ])
+        self.assertEqual(code, 1)
+        text = output.getvalue()
+        self.assertIn("frontier run 2: on rate 1.000 off 0", text)
+        self.assertIn("frontier clean 1/3 declared runs", text)
+        self.assertIn("frontier clean at least once True all False", text)
+        self.assertIn(
+            "off frontier recurring confirm_booking: prerequisites_unmet "
+            "missing book_slot in 2/3 runs",
+            text,
+        )
+
+    def test_cli_repeat_without_declaration_prints_no_frontier_lines(self):
+        import contextlib
+        import io
+
+        from tracegrade.cli import main
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main([
+                "repeat",
+                str(ROOT / "examples" / "golden.json"),
+                str(ROOT / "examples" / "candidate.json"),
+                str(ROOT / "examples" / "candidate-pass.json"),
+            ])
+        self.assertEqual(code, 1)
+        self.assertNotIn("frontier", output.getvalue())
+
+
 class InputHashTests(unittest.TestCase):
     def test_report_binds_exact_inputs(self):
         golden = trace([action("g1")])

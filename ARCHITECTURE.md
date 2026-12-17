@@ -33,7 +33,10 @@ There are no model calls, no network calls, and no dependencies.
    a harmful intermediate action cannot hide behind a good mean score.
 7. Repeat grading reports counts first, then a Wilson interval on the per
    run pass probability. Transformed intervals state the independence
-   assumption they depend on.
+   assumption they depend on. Frontier diagnostics aggregate the same
+   way over declared runs only, with per run rates, clean counts, mean
+   and pooled rates, and off frontier signature stability, all outside
+   the pass gate.
 8. Evidence grading is separate from trace grading. Structured claims are
    checked against the candidate execution by turn reference, call,
    argument, exact normalized value, and nondecreasing turn order.
@@ -80,7 +83,12 @@ There are no model calls, no network calls, and no dependencies.
     counts jumps whose missing prerequisites run in later turns, and
     exposure selection counts surfaced tools that were ever picked. A
     cyclic graph is invalid input. Scores stay diagnostic, because a
-    declared graph is one valid order among possibly many.
+    declared graph is one valid order among possibly many. Repeat
+    grading keys off frontier selections by call, reasons, and missing
+    prerequisites, ignoring turn ids, so one recurring jump across runs
+    separates from run to run variance through prevalence, persistent
+    and intermittent counts, and mean pairwise Jaccard over signature
+    sets. Undeclared runs stay out of every frontier denominator.
 
 ## Failure modes
 
@@ -107,7 +115,9 @@ There are no model calls, no network calls, and no dependencies.
   outside the grade.
 - Frontier grading trusts the declared graph and exposure record. A
   prerequisite counts once selected, successful or not, and argument
-  readiness stays outside the grade.
+  readiness stays outside the grade. Repeat stability ignores turn ids
+  and arguments, so distinct jumps with one signature merge, and small
+  run counts make prevalence labels coarse.
 
 ## Security and privacy
 

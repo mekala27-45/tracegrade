@@ -147,6 +147,56 @@ def _print_summary(report: dict) -> None:
         )
 
 
+def _rate_text(value: float | None) -> str:
+    return f"{value:.3f}" if value is not None else "none"
+
+
+def _print_frontier_repeat(frontier: dict) -> None:
+    if not frontier["declared"]:
+        return
+    for row in frontier["per_run"]:
+        if not row["declared"]:
+            print(f"frontier run {row['run']}: not declared")
+            continue
+        print(
+            f"frontier run {row['run']}: on rate "
+            f"{_rate_text(row['on_frontier_selection_rate'])} "
+            f"off {row['off_frontier_selections']} "
+            f"coverage {_rate_text(row['frontier_coverage'])} "
+            f"clean {row['frontier_clean']}"
+        )
+    print(
+        f"frontier clean {frontier['frontier_clean_runs']}/"
+        f"{frontier['declared_runs']} declared runs "
+        f"mean on rate {_rate_text(frontier['mean_on_frontier_selection_rate'])} "
+        f"pooled on rate {_rate_text(frontier['pooled_on_frontier_selection_rate'])}"
+    )
+    print(
+        "frontier clean at least once "
+        f"{frontier['frontier_clean_at_least_once_observed']} "
+        f"all {frontier['frontier_clean_all_observed']}"
+    )
+    stability = frontier["off_frontier_stability"]
+    print(
+        f"off frontier stability signatures {stability['distinct_signatures']} "
+        f"persistent {stability['persistent_signatures']} "
+        f"intermittent {stability['intermittent_signatures']} "
+        f"single run {stability['single_run_signatures']} "
+        f"mean pairwise jaccard {_rate_text(stability['mean_pairwise_jaccard'])}"
+    )
+    for row in stability["signatures"]:
+        if row["runs_present"] < 2:
+            continue
+        missing = ", ".join(row["missing_prerequisites"])
+        suffix = f" missing {missing}" if missing else ""
+        print(
+            f"off frontier recurring {row['call']}: "
+            f"{', '.join(row['reasons'])}{suffix} "
+            f"in {row['runs_present']}/{frontier['declared_runs']} runs "
+            f"occurrences {row['occurrences']}"
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -251,6 +301,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"per run pass rate {result['per_run_pass_rate']:.3f} Wilson 95 [{low:.3f}, {high:.3f}]")
             print(f"pass at least once {result['pass_at_least_once_observed']}")
             print(f"pass all {result['pass_all_observed']}")
+            _print_frontier_repeat(result["frontier"])
         return 0 if result["pass_all_observed"] else 1
     except (OSError, TraceError) as exc:
         print(f"error: {exc}", file=sys.stderr)
