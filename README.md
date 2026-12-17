@@ -21,6 +21,7 @@ Final state scoring can hide a wrong action that later gets corrected. Per turn 
 - Visible to hidden generalization: retention of the visible gain over a starter score on hidden inputs, with overfit tasks as a hard gate
 - Tool use efficiency: golden and candidate call counts, excess calls, redundant exact repeats beyond the golden count, and capped call efficiency as diagnostics
 - Write effects under retry: same key replays count once, new key or unkeyed repeats count as duplicate effects, and key conflicts fail as a hard gate
+- Prerequisite frontier grading for tool discovery: on frontier selection rate, off frontier selections with reasons, frontier coverage of golden tools, recovery after a jump, and exposed tools that were never selected
 
 ## Quick start
 
@@ -33,6 +34,7 @@ PYTHONPATH=src python3 -m tracegrade evidence examples/golden.json examples/cand
 PYTHONPATH=src python3 -m tracegrade freshness examples/freshness.json
 PYTHONPATH=src python3 -m tracegrade generalization examples/generalization.json
 PYTHONPATH=src python3 -m tracegrade grade examples/writes-golden.json examples/candidate-replay.json
+PYTHONPATH=src python3 -m tracegrade grade examples/frontier-golden.json examples/frontier-candidate.json
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
@@ -113,6 +115,52 @@ Capability scores are diagnostics only. They never change the pass gate, because
 Correct output can still cost too many tool calls. Every grade report counts golden calls and candidate calls, excess calls over golden, and redundant calls. A call is redundant when the same normalized call already appeared at least as many times as it appears in golden, so a repeat the task needs is never counted as waste. A keyed write replay under the same key is excluded because it is one effect. Call efficiency is golden calls over candidate calls, capped at 1, so doing less work never scores above exact.
 
 These metrics are diagnostics only and never change the pass gate. Extra exploration can be valid on a task whose golden trace is one valid path, so efficiency belongs beside accuracy in a report, not inside the gate.
+
+## Prerequisite frontier grading
+
+Tool discovery traces fail in a way action accuracy blurs. A run can pick a tool before the tools it depends on were ever selected, or after a tool was exposed but before its prerequisites were met, and still land on the right final state. Declare the dependency graph on the golden trace and, when the runtime records it, the tools exposed on each candidate turn:
+
+```json
+{
+  "id": "discover-booking-tools",
+  "tool_prerequisites": {
+    "book_slot": ["search_slots"],
+    "confirm_booking": ["book_slot"],
+    "send_reminder": ["confirm_booking"]
+  },
+  "turns": []
+}
+```
+
+```json
+{"id": "t2", "action": true, "exposed_tools": ["confirm_booking"],
+ "calls": [{"name": "confirm_booking", "args": {"patient": "Maya Rao"}}]}
+```
+
+```bash
+PYTHONPATH=src python3 -m tracegrade grade examples/frontier-golden.json examples/frontier-candidate.json
+```
+
+Verified output:
+
+```text
+trace discover-booking-tools: FAIL
+action accuracy 3/4 all turn accuracy 0.75
+frontier selections 3/4 on rate 0.750 off 1 coverage 3/4 0.750 recovery 1/1
+exposed tools selected 4/4 never selected none
+off frontier t2 confirm_booking: prerequisites_unmet missing book_slot
+```
+
+The run confirms before it books, then goes back and books, so the jump recovers. Confirmation still never counts as covered, because it was never selected from the frontier.
+
+Rules:
+
+- Only the golden `tool_prerequisites` declaration counts. A candidate declaration cannot relabel its own jumps. Candidate `exposed_tools` is observed trace data, and exposure is cumulative across turns.
+- The frontier before a turn is every declared tool not yet selected whose prerequisites were all selected in earlier candidate turns, and that has been exposed when exposure data is present. A selection is on the frontier only when it sits in that set.
+- Calls inside one turn are simultaneous. A prerequisite selected in the same turn does not unlock its dependent until a later turn, and a second selection of one tool is `already_selected`.
+- Off frontier rows carry turn id, call name, reasons, and missing prerequisites. Reasons are `undeclared_tool`, `prerequisites_unmet`, `not_exposed`, and `already_selected`, and one selection can carry several.
+- On frontier selection rate is on frontier selections over all candidate selections. Frontier coverage is distinct golden tools selected on the frontier at least once over distinct golden tools, with the uncovered tools listed. Frontier recovery is jumps whose missing prerequisites are all selected in later turns over jumps with missing prerequisites. Exposure selection is distinct exposed tools ever selected over distinct exposed tools, so a surfaced tool that was never picked stays visible instead of reading as a discovery failure.
+- A cyclic graph, a self prerequisite, or a repeated name is invalid input and exits with code 2. Frontier metrics are diagnostics only and never change the pass gate, because a declared graph is one valid order and another order can still be correct work. Traces without either field grade exactly as before, with frontier rates reported as null.
 
 ## Frozen input binding
 
@@ -296,6 +344,7 @@ Retention is hidden gain over starter divided by visible gain over starter. The 
 - Generalization grades declared scores only. It cannot tell whether hidden inputs stayed hidden, whether visible and hidden scores share a scale, or whether a reference score was measured fairly.
 - The input hash binds canonical parsed traces, not raw file bytes. Formatting only edits keep the same hash, and masked sensitive or key values can change without moving it.
 - Write grading covers declared write calls only, with every argument field treated as semantic payload. Volatile request fields in args will read as different writes. Effects are inferred from declared dedupe behavior, not observed server outcomes or key retention, and a replay bundled into a turn with other calls gets no exemption.
+- Frontier grading trusts the declared graph and declared exposure. It grades tool names only, not argument readiness, and a prerequisite counts as met once the tool was selected, whether or not that call succeeded. Exposure that the runtime never recorded cannot be graded.
 
 See ARCHITECTURE.md for design notes and ROADMAP.md for follow up work.
 

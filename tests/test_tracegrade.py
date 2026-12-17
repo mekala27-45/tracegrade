@@ -834,6 +834,293 @@ class EfficiencyTests(unittest.TestCase):
         self.assertEqual(grade_trace(golden, candidate).metrics["call_efficiency"], 0.0)
 
 
+def frontier_trace(turns, prerequisites=None, trace_id="frontier"):
+    data = {"id": trace_id, "turns": turns}
+    if prerequisites is not None:
+        data["tool_prerequisites"] = prerequisites
+    return parse_trace(data)
+
+
+def tool_turn(turn_id, *names, exposed=None):
+    turn = {
+        "id": turn_id,
+        "action": bool(names),
+        "calls": [{"name": name, "args": {}} for name in names],
+    }
+    if exposed is not None:
+        turn["exposed_tools"] = exposed
+    return turn
+
+
+CHAIN = {"book": ["search"], "confirm": ["book"]}
+
+
+def chain_golden():
+    return frontier_trace(
+        [tool_turn("g1", "search"), tool_turn("g2", "book"),
+         tool_turn("g3", "confirm")],
+        CHAIN,
+    )
+
+
+class FrontierTests(unittest.TestCase):
+    def test_example_jump_and_recovery(self):
+        golden = load_trace(ROOT / "examples" / "frontier-golden.json")
+        candidate = load_trace(ROOT / "examples" / "frontier-candidate.json")
+        report = grade_trace(golden, candidate)
+        frontier = report.metrics["frontier"]
+        self.assertTrue(frontier["declared"])
+        self.assertEqual(frontier["selections"], 4)
+        self.assertEqual(frontier["on_frontier_selections"], 3)
+        self.assertEqual(frontier["on_frontier_selection_rate"], 0.75)
+        self.assertEqual(frontier["off_frontier_selections"], 1)
+        self.assertEqual(frontier["prerequisite_gap_selections"], 1)
+        self.assertEqual(frontier["frontier_coverage"], 0.75)
+        self.assertEqual(frontier["uncovered_golden_tools"], ["confirm_booking"])
+        self.assertEqual(frontier["frontier_recovery_rate"], 1.0)
+        self.assertEqual(frontier["exposure_selection_rate"], 1.0)
+        self.assertEqual(
+            report.off_frontier_selections,
+            [{
+                "turn_id": "t2",
+                "call": "confirm_booking",
+                "reasons": ["prerequisites_unmet"],
+                "missing_prerequisites": ["book_slot"],
+            }],
+        )
+        self.assertEqual(
+            report.to_dict()["off_frontier_selections"],
+            report.off_frontier_selections,
+        )
+
+    def test_in_order_chain_is_fully_on_frontier(self):
+        candidate = frontier_trace(
+            [tool_turn("c1", "search"), tool_turn("c2", "book"),
+             tool_turn("c3", "confirm")]
+        )
+        frontier = grade_trace(chain_golden(), candidate).metrics["frontier"]
+        self.assertEqual(frontier["on_frontier_selection_rate"], 1.0)
+        self.assertEqual(frontier["frontier_coverage"], 1.0)
+        self.assertEqual(frontier["uncovered_golden_tools"], [])
+        self.assertIsNone(frontier["frontier_recovery_rate"])
+        self.assertEqual(frontier["final_frontier"], [])
+        self.assertEqual(frontier["max_frontier_size"], 1)
+
+    def test_same_turn_prerequisite_does_not_unlock(self):
+        candidate = frontier_trace(
+            [tool_turn("c1", "search", "book"), tool_turn("c2", "confirm")]
+        )
+        report = grade_trace(chain_golden(), candidate)
+        frontier = report.metrics["frontier"]
+        self.assertEqual(frontier["on_frontier_selections"], 2)
+        self.assertEqual(
+            report.off_frontier_selections[0]["missing_prerequisites"],
+            ["search"],
+        )
+        # The prerequisite ran in the same simultaneous turn, not later,
+        # so the jump does not count as recovered.
+        self.assertEqual(frontier["recovered_jumps"], 0)
+        self.assertEqual(frontier["frontier_recovery_rate"], 0.0)
+
+    def test_unrecovered_jump_and_final_frontier(self):
+        candidate = frontier_trace(
+            [tool_turn("c1", "confirm"), tool_turn("c2", "search")]
+        )
+        frontier = grade_trace(chain_golden(), candidate).metrics["frontier"]
+        self.assertEqual(frontier["recoverable_jumps"], 1)
+        self.assertEqual(frontier["recovered_jumps"], 0)
+        self.assertEqual(frontier["frontier_coverage"], 1 / 3)
+        self.assertEqual(frontier["uncovered_golden_tools"], ["book", "confirm"])
+        self.assertEqual(frontier["final_frontier"], ["book"])
+
+    def test_repeat_selection_is_already_selected(self):
+        candidate = frontier_trace(
+            [tool_turn("c1", "search"), tool_turn("c2", "search", "search")]
+        )
+        report = grade_trace(chain_golden(), candidate)
+        reasons = [row["reasons"] for row in report.off_frontier_selections]
+        self.assertEqual(reasons, [["already_selected"], ["already_selected"]])
+        self.assertEqual(
+            report.metrics["frontier"]["on_frontier_selection_rate"], 1 / 3
+        )
+
+    def test_undeclared_tool_is_off_frontier(self):
+        candidate = frontier_trace([tool_turn("c1", "mystery")])
+        report = grade_trace(chain_golden(), candidate)
+        self.assertEqual(
+            report.off_frontier_selections[0]["reasons"], ["undeclared_tool"]
+        )
+
+    def test_exposure_gap_and_never_selected(self):
+        candidate = frontier_trace([
+            tool_turn("c1", "search", exposed=["search", "book"]),
+            tool_turn("c2", "confirm", exposed=[]),
+            tool_turn("c3", "book", exposed=["confirm", "reminder"]),
+        ])
+        report = grade_trace(chain_golden(), candidate)
+        frontier = report.metrics["frontier"]
+        self.assertEqual(
+            report.off_frontier_selections[0]["reasons"],
+            ["prerequisites_unmet", "not_exposed"],
+        )
+        self.assertEqual(frontier["exposed_tools"], 4)
+        self.assertEqual(frontier["exposed_selected_tools"], 3)
+        self.assertEqual(frontier["exposure_selection_rate"], 0.75)
+        self.assertEqual(frontier["exposed_never_selected"], ["reminder"])
+        self.assertEqual(frontier["frontier_recovery_rate"], 1.0)
+
+    def test_exposure_only_declaration(self):
+        golden = frontier_trace([tool_turn("g1", "search")])
+        candidate = frontier_trace([
+            tool_turn("c1", "book", exposed=["search"]),
+            tool_turn("c2", "search"),
+        ])
+        report = grade_trace(golden, candidate)
+        frontier = report.metrics["frontier"]
+        self.assertTrue(frontier["declared"])
+        self.assertEqual(
+            report.off_frontier_selections[0]["reasons"],
+            ["undeclared_tool", "not_exposed"],
+        )
+        self.assertEqual(frontier["on_frontier_selections"], 1)
+
+    def test_frontier_is_diagnostic_only(self):
+        golden = frontier_trace(
+            [tool_turn("g1", "search"), tool_turn("g2", "book")],
+            {"book": ["search"]},
+        )
+        candidate = frontier_trace([
+            tool_turn("c1", "search", exposed=["search"]),
+            tool_turn("c2", "book", exposed=[]),
+        ])
+        report = grade_trace(golden, candidate)
+        self.assertTrue(report.passed)
+        self.assertEqual(report.metrics["frontier"]["off_frontier_selections"], 1)
+
+    def test_only_golden_declaration_counts(self):
+        candidate = frontier_trace(
+            [tool_turn("c1", "confirm")], {"confirm": []}
+        )
+        report = grade_trace(chain_golden(), candidate)
+        self.assertEqual(
+            report.off_frontier_selections[0]["missing_prerequisites"], ["book"]
+        )
+        plain_golden = frontier_trace([tool_turn("g1", "search")])
+        relabeled = frontier_trace(
+            [tool_turn("c1", "search")], {"search": ["book"]}
+        )
+        frontier = grade_trace(plain_golden, relabeled).metrics["frontier"]
+        self.assertFalse(frontier["declared"])
+        self.assertIsNone(frontier["on_frontier_selection_rate"])
+
+    def test_branching_frontier_size(self):
+        golden = frontier_trace(
+            [tool_turn("g1", "a"), tool_turn("g2", "b"), tool_turn("g3", "c")],
+            {"c": ["a"]},
+        )
+        candidate = frontier_trace([tool_turn("c1", "a")])
+        frontier = grade_trace(golden, candidate).metrics["frontier"]
+        self.assertEqual(frontier["max_frontier_size"], 2)
+        self.assertEqual(frontier["final_frontier"], ["b", "c"])
+
+    def test_no_declaration_stays_backward_compatible(self):
+        golden = load_trace(ROOT / "examples" / "golden.json")
+        candidate = load_trace(ROOT / "examples" / "candidate-pass.json")
+        report = grade_trace(golden, candidate)
+        frontier = report.metrics["frontier"]
+        self.assertFalse(frontier["declared"])
+        self.assertEqual(frontier["selections"], 0)
+        self.assertIsNone(frontier["frontier_coverage"])
+        self.assertEqual(report.off_frontier_selections, [])
+        self.assertTrue(report.passed)
+
+    def test_empty_candidate_with_graph(self):
+        candidate = frontier_trace([tool_turn("c1")])
+        frontier = grade_trace(chain_golden(), candidate).metrics["frontier"]
+        self.assertIsNone(frontier["on_frontier_selection_rate"])
+        self.assertEqual(frontier["frontier_coverage"], 0.0)
+        self.assertEqual(
+            frontier["uncovered_golden_tools"], ["book", "confirm", "search"]
+        )
+        self.assertEqual(frontier["final_frontier"], ["search"])
+
+    def test_invalid_prerequisite_graphs(self):
+        bad_graphs = [
+            {"a": ["b"], "b": ["a"]},
+            {"a": ["b"], "b": ["c"], "c": ["a"]},
+            {"a": ["a"]},
+            {"a": ["b", "b"]},
+            {"a": "b"},
+            {"a": [""]},
+            {"a": [1]},
+            {"": ["b"]},
+            ["a"],
+            {"a": [f"tool-{index}" for index in range(101)]},
+        ]
+        for graph in bad_graphs:
+            with self.subTest(graph=graph):
+                with self.assertRaises(TraceError):
+                    frontier_trace([tool_turn("g1", "a")], graph)
+
+    def test_invalid_exposed_tools(self):
+        for exposed in (["a", "a"], "a", [""], [1]):
+            with self.subTest(exposed=exposed):
+                with self.assertRaises(TraceError):
+                    frontier_trace([tool_turn("c1", "a", exposed=exposed)])
+        null_turn = tool_turn("c1", "a")
+        null_turn["exposed_tools"] = None
+        with self.assertRaises(TraceError):
+            frontier_trace([null_turn])
+
+    def test_hashes_bind_frontier_declaration(self):
+        golden = chain_golden()
+        candidate = frontier_trace([
+            tool_turn("c1", "search", exposed=["book", "search"]),
+        ])
+        reordered = frontier_trace([
+            tool_turn("c1", "search", exposed=["search", "book"]),
+        ])
+        self.assertEqual(
+            input_hash(golden, candidate), input_hash(golden, reordered)
+        )
+        other_graph = frontier_trace(
+            [tool_turn("g1", "search"), tool_turn("g2", "book"),
+             tool_turn("g3", "confirm")],
+            {"book": ["search"]},
+        )
+        self.assertNotEqual(
+            input_hash(golden, candidate), input_hash(other_graph, candidate)
+        )
+        plain = frontier_trace([tool_turn("g1", "search")])
+        plain_candidate = frontier_trace([tool_turn("c1", "search")])
+        self.assertNotEqual(
+            grade_trace(golden, candidate).config_hash,
+            grade_trace(plain, plain_candidate).config_hash,
+        )
+
+    def test_cli_prints_frontier_summary(self):
+        import contextlib
+        import io
+
+        from tracegrade.cli import main
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main([
+                "grade",
+                str(ROOT / "examples" / "frontier-golden.json"),
+                str(ROOT / "examples" / "frontier-candidate.json"),
+            ])
+        self.assertEqual(code, 1)
+        text = output.getvalue()
+        self.assertIn("frontier selections 3/4 on rate 0.750", text)
+        self.assertIn(
+            "off frontier t2 confirm_booking: prerequisites_unmet "
+            "missing book_slot",
+            text,
+        )
+
+
 class InputHashTests(unittest.TestCase):
     def test_report_binds_exact_inputs(self):
         golden = trace([action("g1")])

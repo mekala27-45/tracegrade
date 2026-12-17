@@ -44,6 +44,16 @@ Scoring version 2 definitions
   Excess effects and idempotency key conflicts are hard gates, so a
   duplicate write cannot hide behind a correct final state. Key values
   never enter the report.
+- Prerequisite frontier grading is diagnostic only. The golden trace may
+  declare tool prerequisites, and candidate turns may declare the tools
+  exposed that turn. A selection is on the frontier when the tool is in
+  the declared universe, every prerequisite was selected in an earlier
+  candidate turn, the tool was exposed by that turn when exposure data
+  is present, and the tool was not already selected. Calls inside one
+  turn are simultaneous, so they never satisfy each other. Coverage
+  counts golden tools reached on the frontier. Recovery counts an
+  off-frontier jump whose missing prerequisites are all selected in
+  later turns.
 """
 
 from __future__ import annotations
@@ -62,6 +72,9 @@ MAX_TURNS = 10_000
 MAX_CLAIMS = 10_000
 MAX_CALLS_PER_TURN = 100
 MAX_CAPABILITIES_PER_TURN = 20
+MAX_PREREQUISITE_TOOLS = 1_000
+MAX_PREREQUISITES_PER_TOOL = 100
+MAX_EXPOSED_TOOLS_PER_TURN = 1_000
 MAX_DEPTH = 32
 MAX_FILE_BYTES = 8 * 1024 * 1024
 GAP_PENALTY = -0.6
@@ -88,6 +101,8 @@ class Turn:
     state: Any = None
     has_state: bool = False
     capabilities: tuple[str, ...] = ()
+    exposed_tools: tuple[str, ...] = ()
+    has_exposed_tools: bool = False
 
 
 @dataclass(frozen=True)
@@ -96,6 +111,9 @@ class Trace:
     turns: tuple[Turn, ...]
     forbidden_calls: tuple[str, ...] = ()
     write_calls: tuple[str, ...] = ()
+    # Sorted (tool, prerequisites) pairs, so the frozen trace stays
+    # hashable and the declaration order never affects grading.
+    tool_prerequisites: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -121,6 +139,7 @@ class GradeReport:
     confusable: list[dict[str, Any]] = field(default_factory=list)
     forbidden_hits: list[dict[str, Any]] = field(default_factory=list)
     write_violations: list[dict[str, Any]] = field(default_factory=list)
+    off_frontier_selections: list[dict[str, Any]] = field(default_factory=list)
     final_state_diff: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -137,6 +156,7 @@ class GradeReport:
             "confusable": self.confusable,
             "forbidden_hits": self.forbidden_hits,
             "write_violations": self.write_violations,
+            "off_frontier_selections": self.off_frontier_selections,
             "final_state_diff": self.final_state_diff,
         }
 
@@ -190,10 +210,80 @@ def _reject_constant(name: str) -> Any:
     raise TraceError(f"non finite constant is not allowed: {name}")
 
 
+def _tool_name_list(value: Any, field_name: str, limit: int) -> tuple[str, ...]:
+    if (
+        not isinstance(value, list)
+        or len(value) > limit
+        or not all(isinstance(item, str) and item.strip() for item in value)
+    ):
+        raise TraceError(
+            f"{field_name} must be a list of non empty strings within the limit"
+        )
+    names = tuple(item.strip() for item in value)
+    if len(set(names)) != len(names):
+        raise TraceError(f"{field_name} must not repeat a tool name")
+    return names
+
+
+def _parse_tool_prerequisites(
+    value: Any,
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    if not isinstance(value, dict) or len(value) > MAX_PREREQUISITE_TOOLS:
+        raise TraceError("tool_prerequisites must be an object within the limit")
+    graph: dict[str, tuple[str, ...]] = {}
+    for raw_tool, raw_prerequisites in value.items():
+        if not isinstance(raw_tool, str) or not raw_tool.strip():
+            raise TraceError("tool_prerequisites keys must be non empty strings")
+        tool = raw_tool.strip()
+        if tool in graph:
+            raise TraceError(f"tool_prerequisites repeats a tool name: {tool}")
+        prerequisites = _tool_name_list(
+            raw_prerequisites,
+            f"tool_prerequisites[{tool}]",
+            MAX_PREREQUISITES_PER_TOOL,
+        )
+        if tool in prerequisites:
+            raise TraceError(f"tool {tool} must not require itself")
+        graph[tool] = tuple(sorted(prerequisites))
+    # A cycle can never reach the frontier, so it is invalid input rather
+    # than a zero score. Iterative depth first search keeps deep graphs
+    # off the call stack.
+    visiting: set[str] = set()
+    done: set[str] = set()
+    for root in graph:
+        if root in done:
+            continue
+        stack: list[tuple[str, bool]] = [(root, False)]
+        while stack:
+            tool, expanded = stack.pop()
+            if expanded:
+                visiting.discard(tool)
+                done.add(tool)
+                continue
+            if tool in done:
+                continue
+            if tool in visiting:
+                raise TraceError("tool_prerequisites must not contain a cycle")
+            visiting.add(tool)
+            stack.append((tool, True))
+            for prerequisite in graph.get(tool, ()):
+                if prerequisite in visiting:
+                    raise TraceError("tool_prerequisites must not contain a cycle")
+                if prerequisite not in done:
+                    stack.append((prerequisite, False))
+    return tuple(sorted(graph.items()))
+
+
 def parse_trace(data: Any) -> Trace:
     if not isinstance(data, dict):
         raise TraceError("trace root must be an object")
-    unknown = set(data) - {"id", "turns", "forbidden_calls", "write_calls"}
+    unknown = set(data) - {
+        "id",
+        "turns",
+        "forbidden_calls",
+        "write_calls",
+        "tool_prerequisites",
+    }
     if unknown:
         raise TraceError(f"unknown trace fields: {sorted(unknown)}")
     trace_id = data.get("id")
@@ -216,13 +306,24 @@ def parse_trace(data: Any) -> Trace:
         raise TraceError("write_calls must be a list of non empty strings")
     if len(set(write_calls)) != len(write_calls):
         raise TraceError("write_calls must not repeat a call name")
+    tool_prerequisites = _parse_tool_prerequisites(
+        data.get("tool_prerequisites", {})
+    )
 
     turns: list[Turn] = []
     seen_ids: set[str] = set()
     for index, raw_turn in enumerate(raw_turns):
         if not isinstance(raw_turn, dict):
             raise TraceError(f"turn {index} must be an object")
-        unknown_turn = set(raw_turn) - {"id", "action", "correction", "calls", "state", "capabilities"}
+        unknown_turn = set(raw_turn) - {
+            "id",
+            "action",
+            "correction",
+            "calls",
+            "state",
+            "capabilities",
+            "exposed_tools",
+        }
         if unknown_turn:
             raise TraceError(f"turn {index} has unknown fields: {sorted(unknown_turn)}")
         turn_id = raw_turn.get("id", f"turn-{index + 1}")
@@ -275,6 +376,16 @@ def parse_trace(data: Any) -> Trace:
         capabilities = tuple(item.strip() for item in raw_capabilities)
         if len(set(capabilities)) != len(capabilities):
             raise TraceError(f"turn {turn_id} capabilities must not repeat a name")
+        has_exposed_tools = "exposed_tools" in raw_turn
+        exposed_tools = (
+            _tool_name_list(
+                raw_turn["exposed_tools"],
+                f"turn {turn_id} exposed_tools",
+                MAX_EXPOSED_TOOLS_PER_TURN,
+            )
+            if has_exposed_tools
+            else ()
+        )
         has_state = "state" in raw_turn
         state = raw_turn.get("state")
         if has_state:
@@ -290,6 +401,8 @@ def parse_trace(data: Any) -> Trace:
                 state=state,
                 has_state=has_state,
                 capabilities=capabilities,
+                exposed_tools=exposed_tools,
+                has_exposed_tools=has_exposed_tools,
             )
         )
     return Trace(
@@ -297,6 +410,7 @@ def parse_trace(data: Any) -> Trace:
         turns=tuple(turns),
         forbidden_calls=tuple(forbidden),
         write_calls=tuple(write_calls),
+        tool_prerequisites=tool_prerequisites,
     )
 
 
@@ -556,23 +670,32 @@ def _canonical_trace(trace: Trace) -> dict[str, Any]:
         # Calls inside one turn are an unordered multiset in scoring, so
         # the snapshot form sorts them and keeps duplicates.
         calls.sort(key=lambda item: json.dumps(item, sort_keys=True))
-        turns.append(
-            {
-                "id": turn.turn_id,
-                "action": turn.action,
-                "correction": turn.correction,
-                "capabilities": sorted(turn.capabilities),
-                "has_state": turn.has_state,
-                "state": _canonical_value(turn.state) if turn.has_state else None,
-                "calls": calls,
-            }
-        )
-    return {
+        canonical_turn: dict[str, Any] = {
+            "id": turn.turn_id,
+            "action": turn.action,
+            "correction": turn.correction,
+            "capabilities": sorted(turn.capabilities),
+            "has_state": turn.has_state,
+            "state": _canonical_value(turn.state) if turn.has_state else None,
+            "calls": calls,
+        }
+        # Frontier fields enter the snapshot only when declared, so the
+        # hash of a trace written before they existed does not move.
+        if turn.has_exposed_tools:
+            canonical_turn["exposed_tools"] = sorted(turn.exposed_tools)
+        turns.append(canonical_turn)
+    canonical: dict[str, Any] = {
         "id": trace.trace_id,
         "forbidden_calls": sorted(trace.forbidden_calls),
         "write_calls": sorted(trace.write_calls),
         "turns": turns,
     }
+    if trace.tool_prerequisites:
+        canonical["tool_prerequisites"] = {
+            tool: sorted(prerequisites)
+            for tool, prerequisites in trace.tool_prerequisites
+        }
+    return canonical
 
 
 def input_hash(
@@ -612,6 +735,7 @@ def _config_hash(
     write_calls: tuple[str, ...] = (),
     capabilities: tuple[str, ...] = (),
     capability_first_k: int = 2,
+    frontier_declared: bool = False,
 ) -> str:
     config: dict[str, Any] = {
         "scoring_version": SCORING_VERSION,
@@ -627,6 +751,8 @@ def _config_hash(
         config["capabilities"] = sorted(capabilities)
         config["capability_first_k"] = capability_first_k
         config["capability_rule"] = "golden_tags_full_turn_result_diagnostic"
+    if frontier_declared:
+        config["frontier_rule"] = "golden_prerequisites_candidate_exposure_diagnostic"
     payload = json.dumps(config, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
@@ -840,6 +966,170 @@ def _efficiency_analysis(golden: Trace, candidate: Trace) -> dict[str, Any]:
     }
 
 
+def _frontier_analysis(golden: Trace, candidate: Trace) -> dict[str, Any]:
+    """Grade tool selection against the prerequisite frontier.
+
+    Only the golden prerequisite declaration counts, so a run cannot
+    relabel its own jumps as valid. Candidate exposure is observed trace
+    data: when any candidate turn declares exposed_tools, exposure is
+    cumulative and a selection of a tool never exposed by that turn is
+    off the frontier. The frontier before a turn is every declared tool
+    not yet selected whose prerequisites were all selected in earlier
+    turns and that has been exposed when exposure data is present.
+    Calls inside one turn are simultaneous, so a prerequisite selected
+    in the same turn does not unlock its dependent until a later turn,
+    and a second selection of one tool in a turn is already selected.
+
+    Coverage is distinct golden tools selected on the frontier at least
+    once over distinct golden tools. Recovery is off-frontier jumps
+    whose missing prerequisites are all selected in later turns over
+    off-frontier jumps with missing prerequisites. Exposure selection
+    is distinct exposed tools ever selected over distinct exposed
+    tools, so a tool that was surfaced and never picked stays visible.
+    These metrics are diagnostics and never change the pass gate,
+    because a declared graph is one valid order and other orders can
+    still be correct work.
+    """
+    prerequisites = dict(golden.tool_prerequisites)
+    has_exposure = any(turn.has_exposed_tools for turn in candidate.turns)
+    declared = bool(prerequisites) or has_exposure
+    golden_tools = {
+        call.name for turn in golden.turns for call in turn.calls
+    }
+    empty: dict[str, Any] = {
+        "declared": declared,
+        "selections": 0,
+        "on_frontier_selections": 0,
+        "on_frontier_selection_rate": None,
+        "off_frontier_selections": 0,
+        "prerequisite_gap_selections": 0,
+        "golden_tools": len(golden_tools),
+        "frontier_covered_tools": 0,
+        "frontier_coverage": None,
+        "uncovered_golden_tools": [],
+        "recoverable_jumps": 0,
+        "recovered_jumps": 0,
+        "frontier_recovery_rate": None,
+        "exposed_tools": 0,
+        "exposed_selected_tools": 0,
+        "exposure_selection_rate": None,
+        "exposed_never_selected": [],
+        "max_frontier_size": 0,
+        "final_frontier": [],
+    }
+    if not declared:
+        return {"metrics": empty, "off_frontier": []}
+
+    universe = set(golden_tools) | set(prerequisites)
+    for required in prerequisites.values():
+        universe.update(required)
+    if has_exposure:
+        for turn in candidate.turns:
+            universe.update(turn.exposed_tools)
+
+    occurrences: dict[str, list[int]] = {}
+    for index, turn in enumerate(candidate.turns):
+        for call in turn.calls:
+            occurrences.setdefault(call.name, []).append(index)
+
+    selected_before: set[str] = set()
+    exposed_so_far: set[str] = set()
+    ever_selected: set[str] = set()
+    covered: set[str] = set()
+    selections = 0
+    on_frontier = 0
+    gap_selections = 0
+    max_frontier_size = 0
+    off_frontier: list[dict[str, Any]] = []
+    jumps: list[tuple[int, tuple[str, ...]]] = []
+
+    def frontier(selected: set[str], exposed: set[str]) -> set[str]:
+        return {
+            tool
+            for tool in universe
+            if tool not in selected
+            and set(prerequisites.get(tool, ())) <= selected
+            and (not has_exposure or tool in exposed)
+        }
+
+    for index, turn in enumerate(candidate.turns):
+        exposed_so_far.update(turn.exposed_tools)
+        ready = frontier(selected_before, exposed_so_far)
+        max_frontier_size = max(max_frontier_size, len(ready))
+        selected_this_turn: set[str] = set()
+        for call in turn.calls:
+            selections += 1
+            ever_selected.add(call.name)
+            missing = tuple(
+                sorted(
+                    required
+                    for required in prerequisites.get(call.name, ())
+                    if required not in selected_before
+                )
+            )
+            reasons: list[str] = []
+            if call.name not in universe:
+                reasons.append("undeclared_tool")
+            if missing:
+                reasons.append("prerequisites_unmet")
+            if has_exposure and call.name not in exposed_so_far:
+                reasons.append("not_exposed")
+            if call.name in selected_before or call.name in selected_this_turn:
+                reasons.append("already_selected")
+            if reasons:
+                off_frontier.append(
+                    {
+                        "turn_id": turn.turn_id,
+                        "call": call.name,
+                        "reasons": reasons,
+                        "missing_prerequisites": list(missing),
+                    }
+                )
+                if missing:
+                    gap_selections += 1
+                    jumps.append((index, missing))
+            else:
+                on_frontier += 1
+                covered.add(call.name)
+            selected_this_turn.add(call.name)
+        selected_before.update(selected_this_turn)
+
+    covered_golden = covered & golden_tools
+    recovered = sum(
+        1
+        for index, missing in jumps
+        if all(
+            any(occurrence > index for occurrence in occurrences.get(tool, ()))
+            for tool in missing
+        )
+    )
+    exposed_selected = exposed_so_far & ever_selected
+    metrics = {
+        "declared": True,
+        "selections": selections,
+        "on_frontier_selections": on_frontier,
+        "on_frontier_selection_rate": _ratio(on_frontier, selections),
+        "off_frontier_selections": len(off_frontier),
+        "prerequisite_gap_selections": gap_selections,
+        "golden_tools": len(golden_tools),
+        "frontier_covered_tools": len(covered_golden),
+        "frontier_coverage": _ratio(len(covered_golden), len(golden_tools)),
+        "uncovered_golden_tools": sorted(golden_tools - covered_golden),
+        "recoverable_jumps": len(jumps),
+        "recovered_jumps": recovered,
+        "frontier_recovery_rate": _ratio(recovered, len(jumps)),
+        "exposed_tools": len(exposed_so_far),
+        "exposed_selected_tools": len(exposed_selected),
+        "exposure_selection_rate": _ratio(
+            len(exposed_selected), len(exposed_so_far)
+        ),
+        "exposed_never_selected": sorted(exposed_so_far - ever_selected),
+        "max_frontier_size": max_frontier_size,
+        "final_frontier": sorted(frontier(selected_before, exposed_so_far)),
+    }
+    return {"metrics": metrics, "off_frontier": off_frontier}
+
+
 def grade_trace(
     golden: Trace,
     candidate: Trace,
@@ -851,6 +1141,7 @@ def grade_trace(
     if isinstance(capability_first_k, bool) or not isinstance(capability_first_k, int) or capability_first_k < 1:
         raise TraceError("capability_first_k must be a positive integer")
     write_analysis = _write_analysis(golden, candidate)
+    frontier_analysis = _frontier_analysis(golden, candidate)
     pairs = align(golden, candidate)
 
     aligned_rows: list[dict[str, Any]] = []
@@ -1074,6 +1365,7 @@ def grade_trace(
         "capability_macro_accuracy": capability_macro_accuracy,
         "weakest_capability": weakest_capability,
         "capability_first_k": capability_first_k if capabilities else None,
+        "frontier": frontier_analysis["metrics"],
     }
     return GradeReport(
         trace_id=golden.trace_id,
@@ -1084,6 +1376,7 @@ def grade_trace(
             golden.write_calls,
             tuple(capabilities),
             capability_first_k,
+            frontier_analysis["metrics"]["declared"],
         ),
         input_hash=input_hash(golden, candidate),
         metrics=metrics,
@@ -1093,6 +1386,7 @@ def grade_trace(
         confusable=confusable,
         forbidden_hits=forbidden_hits,
         write_violations=write_analysis["violations"],
+        off_frontier_selections=frontier_analysis["off_frontier"],
         final_state_diff=final_diff,
     )
 
