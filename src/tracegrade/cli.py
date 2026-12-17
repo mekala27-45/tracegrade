@@ -100,6 +100,34 @@ def _print_summary(report: dict) -> None:
         )
     for item in report["write_violations"]:
         print(f"write violation {item['turn_id']} {item['call']}: {item['reason']}")
+    frontier = metrics["frontier"]
+    if frontier["declared"]:
+        rate = frontier["on_frontier_selection_rate"]
+        coverage = frontier["frontier_coverage"]
+        rate_text = f"{rate:.3f}" if rate is not None else "none"
+        coverage_text = f"{coverage:.3f}" if coverage is not None else "none"
+        print(
+            f"frontier selections {frontier['on_frontier_selections']}/"
+            f"{frontier['selections']} on rate {rate_text} "
+            f"off {frontier['off_frontier_selections']} "
+            f"coverage {frontier['frontier_covered_tools']}/"
+            f"{frontier['golden_tools']} {coverage_text} "
+            f"recovery {frontier['recovered_jumps']}/"
+            f"{frontier['recoverable_jumps']}"
+        )
+        if frontier["exposed_tools"]:
+            print(
+                f"exposed tools selected {frontier['exposed_selected_tools']}/"
+                f"{frontier['exposed_tools']} "
+                f"never selected {', '.join(frontier['exposed_never_selected']) or 'none'}"
+            )
+        for item in report["off_frontier_selections"]:
+            missing = ", ".join(item["missing_prerequisites"])
+            suffix = f" missing {missing}" if missing else ""
+            print(
+                f"off frontier {item['turn_id']} {item['call']}: "
+                f"{', '.join(item['reasons'])}{suffix}"
+            )
     for name, row in metrics["capabilities"].items():
         print(
             f"capability {name}: {row['passed']}/{row['turns']} "

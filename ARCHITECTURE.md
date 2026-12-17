@@ -71,6 +71,17 @@ There are no model calls, no network calls, and no dependencies.
     stay out of the redundant count. Efficiency is capped at 1 and stays
     diagnostic, because extra exploration can be valid.
 
+14. Frontier grading reads the prerequisite graph from the golden trace
+    only and cumulative exposure from candidate turns. A selection is on
+    the frontier when the tool is declared, unselected, exposed when
+    exposure data exists, and every prerequisite was selected in an
+    earlier turn. Same turn calls are simultaneous and never unlock each
+    other. Coverage counts golden tools reached on the frontier, recovery
+    counts jumps whose missing prerequisites run in later turns, and
+    exposure selection counts surfaced tools that were ever picked. A
+    cyclic graph is invalid input. Scores stay diagnostic, because a
+    declared graph is one valid order among possibly many.
+
 ## Failure modes
 
 - Alignment can prefer deleting a hard turn over a wholly wrong attempt.
@@ -94,6 +105,9 @@ There are no model calls, no network calls, and no dependencies.
 - Write effects are inferred from declared dedupe behavior. Server
   outcomes, key retention windows, and undeclared mutating calls stay
   outside the grade.
+- Frontier grading trusts the declared graph and exposure record. A
+  prerequisite counts once selected, successful or not, and argument
+  readiness stays outside the grade.
 
 ## Security and privacy
 
