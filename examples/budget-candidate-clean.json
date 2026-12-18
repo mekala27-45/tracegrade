@@ -1,0 +1,11 @@
+{
+  "id": "budget-booking",
+  "turns": [
+    {"id": "c1", "action": true, "tokens": 320, "cost_usd": 0.2, "latency_ms": 950,
+     "calls": [{"name": "search_slots", "args": {"clinic": "north"}}]},
+    {"id": "c2", "action": true, "tokens": 420, "cost_usd": 0.25, "latency_ms": 1250,
+     "calls": [{"name": "book_slot", "args": {"patient": "Maya Rao", "time": "10:00"}}]},
+    {"id": "c3", "action": true, "tokens": 210, "cost_usd": 0.13, "latency_ms": 650,
+     "calls": [{"name": "confirm_booking", "args": {"patient": "Maya Rao"}}]}
+  ]
+}

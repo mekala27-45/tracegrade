@@ -58,6 +58,16 @@ Scoring version 2 definitions
   field. Turns match by id and calls match exact first, then by name.
   Each difference is missing, extra, value changed, or order changed
   with a severity, and sensitive values stay masked in the report.
+- Cost and latency budget grading uses per turn usage declared on
+  turns (tokens, cost_usd, latency_ms) and budgets declared on the
+  golden trace only, per turn and in total. A candidate turn over a
+  per turn budget, a candidate total over a total budget, or a
+  budgeted dimension the candidate left unmeasured on any turn fails
+  the pass gate, so a correct but unaffordable run cannot pass.
+  Efficiency per dimension is golden total over candidate total,
+  capped at 1, and is reported only when both traces measured every
+  turn in that dimension. The efficiency score is the mean of the
+  reported dimensions. Usage never changes call or state scoring.
 - Repeat grading aggregates the frontier diagnostics across runs. A
   frontier clean run is a declared run with at least one selection and
   no off-frontier selection. Clean counts, clean at least once, and
@@ -118,6 +128,9 @@ class Turn:
     capabilities: tuple[str, ...] = ()
     exposed_tools: tuple[str, ...] = ()
     has_exposed_tools: bool = False
+    tokens: int | None = None
+    cost_usd: float | None = None
+    latency_ms: float | None = None
 
 
 @dataclass(frozen=True)
@@ -129,6 +142,9 @@ class Trace:
     # Sorted (tool, prerequisites) pairs, so the frozen trace stays
     # hashable and the declaration order never affects grading.
     tool_prerequisites: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # Sorted (scope, sorted (dimension, limit) pairs) for the per_turn
+    # and total budget scopes, so the frozen trace stays hashable.
+    budgets: tuple[tuple[str, tuple[tuple[str, float], ...]], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -155,6 +171,7 @@ class GradeReport:
     forbidden_hits: list[dict[str, Any]] = field(default_factory=list)
     write_violations: list[dict[str, Any]] = field(default_factory=list)
     off_frontier_selections: list[dict[str, Any]] = field(default_factory=list)
+    over_budget_turns: list[dict[str, Any]] = field(default_factory=list)
     final_state_diff: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -172,6 +189,7 @@ class GradeReport:
             "forbidden_hits": self.forbidden_hits,
             "write_violations": self.write_violations,
             "off_frontier_selections": self.off_frontier_selections,
+            "over_budget_turns": self.over_budget_turns,
             "final_state_diff": self.final_state_diff,
         }
 
@@ -289,6 +307,50 @@ def _parse_tool_prerequisites(
     return tuple(sorted(graph.items()))
 
 
+BUDGET_DIMENSIONS = ("tokens", "cost_usd", "latency_ms")
+BUDGET_SCOPES = ("per_turn", "total")
+
+
+def _usage_value(value: Any, field_name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TraceError(f"{field_name} must be a non negative finite number")
+    if not math.isfinite(value) or value < 0:
+        raise TraceError(f"{field_name} must be a non negative finite number")
+    return float(value)
+
+
+def _parse_budgets(
+    value: Any,
+) -> tuple[tuple[str, tuple[tuple[str, float], ...]], ...]:
+    if not isinstance(value, dict) or not value:
+        raise TraceError("budgets must be a non empty object")
+    unknown = set(value) - set(BUDGET_SCOPES)
+    if unknown:
+        raise TraceError(f"unknown budget scopes: {sorted(unknown)}")
+    scopes: list[tuple[str, tuple[tuple[str, float], ...]]] = []
+    for scope in BUDGET_SCOPES:
+        if scope not in value:
+            continue
+        raw = value[scope]
+        if not isinstance(raw, dict) or not raw:
+            raise TraceError(f"budgets.{scope} must be a non empty object")
+        unknown_dims = set(raw) - set(BUDGET_DIMENSIONS)
+        if unknown_dims:
+            raise TraceError(
+                f"unknown budget dimensions in {scope}: {sorted(unknown_dims)}"
+            )
+        limits: list[tuple[str, float]] = []
+        for dimension in BUDGET_DIMENSIONS:
+            if dimension not in raw:
+                continue
+            limit = _usage_value(raw[dimension], f"budgets.{scope}.{dimension}")
+            if dimension == "tokens" and limit != int(limit):
+                raise TraceError(f"budgets.{scope}.tokens must be a whole number")
+            limits.append((dimension, limit))
+        scopes.append((scope, tuple(limits)))
+    return tuple(scopes)
+
+
 def parse_trace(data: Any) -> Trace:
     if not isinstance(data, dict):
         raise TraceError("trace root must be an object")
@@ -298,6 +360,7 @@ def parse_trace(data: Any) -> Trace:
         "forbidden_calls",
         "write_calls",
         "tool_prerequisites",
+        "budgets",
     }
     if unknown:
         raise TraceError(f"unknown trace fields: {sorted(unknown)}")
@@ -324,6 +387,7 @@ def parse_trace(data: Any) -> Trace:
     tool_prerequisites = _parse_tool_prerequisites(
         data.get("tool_prerequisites", {})
     )
+    budgets = _parse_budgets(data["budgets"]) if "budgets" in data else ()
 
     turns: list[Turn] = []
     seen_ids: set[str] = set()
@@ -338,6 +402,9 @@ def parse_trace(data: Any) -> Trace:
             "state",
             "capabilities",
             "exposed_tools",
+            "tokens",
+            "cost_usd",
+            "latency_ms",
         }
         if unknown_turn:
             raise TraceError(f"turn {index} has unknown fields: {sorted(unknown_turn)}")
@@ -401,6 +468,23 @@ def parse_trace(data: Any) -> Trace:
             if has_exposed_tools
             else ()
         )
+        tokens = raw_turn.get("tokens")
+        if tokens is not None and (
+            isinstance(tokens, bool) or not isinstance(tokens, int) or tokens < 0
+        ):
+            raise TraceError(
+                f"turn {turn_id} tokens must be a non negative integer"
+            )
+        cost_usd = (
+            _usage_value(raw_turn["cost_usd"], f"turn {turn_id} cost_usd")
+            if "cost_usd" in raw_turn
+            else None
+        )
+        latency_ms = (
+            _usage_value(raw_turn["latency_ms"], f"turn {turn_id} latency_ms")
+            if "latency_ms" in raw_turn
+            else None
+        )
         has_state = "state" in raw_turn
         state = raw_turn.get("state")
         if has_state:
@@ -418,6 +502,9 @@ def parse_trace(data: Any) -> Trace:
                 capabilities=capabilities,
                 exposed_tools=exposed_tools,
                 has_exposed_tools=has_exposed_tools,
+                tokens=tokens,
+                cost_usd=cost_usd,
+                latency_ms=latency_ms,
             )
         )
     return Trace(
@@ -426,6 +513,7 @@ def parse_trace(data: Any) -> Trace:
         forbidden_calls=tuple(forbidden),
         write_calls=tuple(write_calls),
         tool_prerequisites=tool_prerequisites,
+        budgets=budgets,
     )
 
 
@@ -698,6 +786,12 @@ def _canonical_trace(trace: Trace) -> dict[str, Any]:
         # hash of a trace written before they existed does not move.
         if turn.has_exposed_tools:
             canonical_turn["exposed_tools"] = sorted(turn.exposed_tools)
+        # Usage enters the snapshot only when declared, so the hash of
+        # a trace written before usage existed does not move.
+        for dimension in BUDGET_DIMENSIONS:
+            usage = getattr(turn, dimension)
+            if usage is not None:
+                canonical_turn[dimension] = usage
         turns.append(canonical_turn)
     canonical: dict[str, Any] = {
         "id": trace.trace_id,
@@ -709,6 +803,10 @@ def _canonical_trace(trace: Trace) -> dict[str, Any]:
         canonical["tool_prerequisites"] = {
             tool: sorted(prerequisites)
             for tool, prerequisites in trace.tool_prerequisites
+        }
+    if trace.budgets:
+        canonical["budgets"] = {
+            scope: dict(limits) for scope, limits in trace.budgets
         }
     return canonical
 
@@ -751,6 +849,7 @@ def _config_hash(
     capabilities: tuple[str, ...] = (),
     capability_first_k: int = 2,
     frontier_declared: bool = False,
+    budget_declared: bool = False,
 ) -> str:
     config: dict[str, Any] = {
         "scoring_version": SCORING_VERSION,
@@ -768,6 +867,11 @@ def _config_hash(
         config["capability_rule"] = "golden_tags_full_turn_result_diagnostic"
     if frontier_declared:
         config["frontier_rule"] = "golden_prerequisites_candidate_exposure_diagnostic"
+    if budget_declared:
+        config["budget_rule"] = (
+            "golden_per_turn_and_total_budgets_hard_gate_"
+            "efficiency_golden_over_candidate_capped"
+        )
     payload = json.dumps(config, sort_keys=True)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
@@ -1145,6 +1249,182 @@ def _frontier_analysis(golden: Trace, candidate: Trace) -> dict[str, Any]:
     return {"metrics": metrics, "off_frontier": off_frontier}
 
 
+def _budget_analysis(golden: Trace, candidate: Trace) -> dict[str, Any]:
+    """Grade candidate usage against golden budgets and golden totals.
+
+    Only the golden budget declaration counts, so a run cannot raise
+    its own limits. Per turn budgets compare every measured candidate
+    turn. Total budgets compare the sum of measured candidate turns.
+    A budgeted dimension left unmeasured on any candidate turn cannot
+    be verified, so it fails the gate instead of reading as zero
+    usage. Efficiency is golden total over candidate total, capped
+    at 1 so using less than golden never scores above exact, and it
+    is reported only when both traces measured every turn in that
+    dimension. A zero candidate total with complete measurement is
+    exact efficiency, and the uncapped golden ratio stays null there
+    because the division is undefined.
+    """
+    budgets = {scope: dict(limits) for scope, limits in golden.budgets}
+    declared = bool(budgets)
+    budgeted = {
+        dimension
+        for limits in budgets.values()
+        for dimension in limits
+    }
+    over_rows: list[dict[str, Any]] = []
+    for turn in candidate.turns:
+        for dimension in BUDGET_DIMENSIONS:
+            limit = budgets.get("per_turn", {}).get(dimension)
+            value = getattr(turn, dimension)
+            if limit is None or value is None or value <= limit:
+                continue
+            over_rows.append(
+                {
+                    "turn_id": turn.turn_id,
+                    "dimension": dimension,
+                    "value": int(value) if dimension == "tokens" else value,
+                    "budget": int(limit) if dimension == "tokens" else limit,
+                    "excess": (
+                        int(value - limit)
+                        if dimension == "tokens"
+                        else value - limit
+                    ),
+                    "ratio": value / limit if limit > 0 else None,
+                }
+            )
+    dimensions: dict[str, Any] = {}
+    efficiencies: dict[str, float] = {}
+    unmeasured_budgeted = 0
+    total_over = False
+    for dimension in BUDGET_DIMENSIONS:
+        golden_values = [
+            getattr(turn, dimension)
+            for turn in golden.turns
+            if getattr(turn, dimension) is not None
+        ]
+        candidate_values = [
+            getattr(turn, dimension)
+            for turn in candidate.turns
+            if getattr(turn, dimension) is not None
+        ]
+        golden_total = sum(golden_values)
+        candidate_total = sum(candidate_values)
+        complete = (
+            len(golden_values) == len(golden.turns)
+            and len(candidate_values) == len(candidate.turns)
+        )
+        if dimension in budgeted:
+            unmeasured_budgeted += len(candidate.turns) - len(candidate_values)
+        per_turn_budget = budgets.get("per_turn", {}).get(dimension)
+        total_budget = budgets.get("total", {}).get(dimension)
+        dimension_total_over = (
+            None if total_budget is None else candidate_total > total_budget
+        )
+        if dimension_total_over:
+            total_over = True
+        efficiency = None
+        golden_ratio = None
+        if complete:
+            if candidate_total == 0:
+                efficiency = 1.0
+            else:
+                golden_ratio = golden_total / candidate_total
+                efficiency = min(1.0, golden_ratio)
+            efficiencies[dimension] = efficiency
+        whole = dimension == "tokens"
+        dimensions[dimension] = {
+            "golden_total": int(golden_total) if whole else golden_total,
+            "candidate_total": int(candidate_total) if whole else candidate_total,
+            "golden_measured_turns": len(golden_values),
+            "candidate_measured_turns": len(candidate_values),
+            "complete": complete,
+            "per_turn_budget": (
+                None
+                if per_turn_budget is None
+                else int(per_turn_budget) if whole else per_turn_budget
+            ),
+            "total_budget": (
+                None
+                if total_budget is None
+                else int(total_budget) if whole else total_budget
+            ),
+            "over_budget_turns": sum(
+                1 for row in over_rows if row["dimension"] == dimension
+            ),
+            "max_turn_value": (
+                None
+                if not candidate_values
+                else int(max(candidate_values))
+                if whole
+                else max(candidate_values)
+            ),
+            "total_over_budget": dimension_total_over,
+            "total_excess": (
+                None
+                if total_budget is None
+                else int(max(0, candidate_total - total_budget))
+                if whole
+                else max(0.0, candidate_total - total_budget)
+            ),
+            "total_headroom": (
+                None
+                if total_budget is None
+                else int(total_budget - candidate_total)
+                if whole
+                else total_budget - candidate_total
+            ),
+            "total_budget_ratio": (
+                candidate_total / total_budget
+                if total_budget
+                else None
+            ),
+            "efficiency": efficiency,
+            "golden_ratio": golden_ratio,
+        }
+    efficiency_score = (
+        sum(efficiencies.values()) / len(efficiencies) if efficiencies else None
+    )
+    worst_dimension = (
+        min(
+            efficiencies,
+            key=lambda name: (efficiencies[name], BUDGET_DIMENSIONS.index(name)),
+        )
+        if efficiencies
+        else None
+    )
+    within_budget = (
+        None
+        if not declared
+        else not over_rows and not total_over and unmeasured_budgeted == 0
+    )
+    return {
+        "metrics": {
+            "declared": declared,
+            "budgets": {
+                scope: {
+                    dimension: (
+                        int(limit) if dimension == "tokens" else limit
+                    )
+                    for dimension, limit in limits.items()
+                }
+                for scope, limits in budgets.items()
+            },
+            "within_budget": within_budget,
+            "over_budget_turns": len({row["turn_id"] for row in over_rows}),
+            "over_budget_entries": len(over_rows),
+            "total_over_budget": total_over if declared else None,
+            "unmeasured_budgeted_turns": unmeasured_budgeted,
+            "efficiency_score": efficiency_score,
+            "efficiency_dimensions": [
+                name for name in BUDGET_DIMENSIONS if name in efficiencies
+            ],
+            "worst_dimension": worst_dimension,
+            "dimensions": dimensions,
+        },
+        "over_budget_turns": over_rows,
+    }
+
+
 def grade_trace(
     golden: Trace,
     candidate: Trace,
@@ -1157,6 +1437,7 @@ def grade_trace(
         raise TraceError("capability_first_k must be a positive integer")
     write_analysis = _write_analysis(golden, candidate)
     frontier_analysis = _frontier_analysis(golden, candidate)
+    budget_analysis = _budget_analysis(golden, candidate)
     pairs = align(golden, candidate)
 
     aligned_rows: list[dict[str, Any]] = []
@@ -1306,6 +1587,7 @@ def grade_trace(
         and write_metrics["unsafe_writes"] == 0
         and write_metrics["missing_write_effects"] == 0
         and write_metrics["idempotency_key_conflicts"] == 0
+        and budget_analysis["metrics"]["within_budget"] is not False
     )
     capability_rows: dict[str, dict[str, Any]] = {}
     for index, turn in enumerate(golden.turns):
@@ -1381,6 +1663,7 @@ def grade_trace(
         "weakest_capability": weakest_capability,
         "capability_first_k": capability_first_k if capabilities else None,
         "frontier": frontier_analysis["metrics"],
+        "budget": budget_analysis["metrics"],
     }
     return GradeReport(
         trace_id=golden.trace_id,
@@ -1392,6 +1675,7 @@ def grade_trace(
             tuple(capabilities),
             capability_first_k,
             frontier_analysis["metrics"]["declared"],
+            budget_analysis["metrics"]["declared"],
         ),
         input_hash=input_hash(golden, candidate),
         metrics=metrics,
@@ -1402,6 +1686,7 @@ def grade_trace(
         forbidden_hits=forbidden_hits,
         write_violations=write_analysis["violations"],
         off_frontier_selections=frontier_analysis["off_frontier"],
+        over_budget_turns=budget_analysis["over_budget_turns"],
         final_state_diff=final_diff,
     )
 
@@ -2185,6 +2470,24 @@ def replay_drift(recorded: Trace, replayed: Trace) -> dict[str, Any]:
                 f"{turn_path}.exposed_tools", turn.exposed_tools,
                 other.exposed_tools, "medium", entries,
             )
+        for dimension in BUDGET_DIMENSIONS:
+            recorded_usage = getattr(turn, dimension)
+            replayed_usage = getattr(other, dimension)
+            if recorded_usage is not None and replayed_usage is None:
+                _drift_entry(
+                    entries, f"{turn_path}.{dimension}", "missing", "low",
+                    recorded=recorded_usage,
+                )
+            elif replayed_usage is not None and recorded_usage is None:
+                _drift_entry(
+                    entries, f"{turn_path}.{dimension}", "extra", "low",
+                    replayed=replayed_usage,
+                )
+            elif recorded_usage is not None and recorded_usage != replayed_usage:
+                _drift_entry(
+                    entries, f"{turn_path}.{dimension}", "value_changed",
+                    "low", recorded=recorded_usage, replayed=replayed_usage,
+                )
         _diff_calls(turn_path, turn, other, entries)
         if turn.has_state and not other.has_state:
             _drift_entry(

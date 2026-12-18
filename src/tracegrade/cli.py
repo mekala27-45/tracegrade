@@ -107,6 +107,34 @@ def _print_summary(report: dict) -> None:
         f"excess {metrics['excess_calls']} redundant {metrics['redundant_calls']} "
         f"efficiency {metrics['call_efficiency']:.3f}"
     )
+    budget = metrics["budget"]
+    if budget["declared"]:
+        print(
+            f"budget within {budget['within_budget']} "
+            f"over turns {budget['over_budget_turns']} "
+            f"entries {budget['over_budget_entries']} "
+            f"total over {budget['total_over_budget']} "
+            f"unmeasured {budget['unmeasured_budgeted_turns']} "
+            f"efficiency {_rate_text(budget['efficiency_score'])} "
+            f"worst {budget['worst_dimension'] or 'none'}"
+        )
+        for name in ("tokens", "cost_usd", "latency_ms"):
+            row = budget["dimensions"][name]
+            if row["per_turn_budget"] is None and row["total_budget"] is None:
+                continue
+            print(
+                f"budget {name} candidate {row['candidate_total']:g} "
+                f"golden {row['golden_total']:g} "
+                f"per turn {row['per_turn_budget']} "
+                f"total {row['total_budget']} "
+                f"efficiency {_rate_text(row['efficiency'])}"
+            )
+        for item in report["over_budget_turns"]:
+            print(
+                f"over budget {item['turn_id']} {item['dimension']} "
+                f"{item['value']:g} over {item['budget']:g} "
+                f"excess {item['excess']:g}"
+            )
     if metrics["golden_write_effects"] or metrics["write_attempts"]:
         print(
             f"write effects {metrics['candidate_write_effects']}/"
