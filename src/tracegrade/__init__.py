@@ -21,18 +21,35 @@ from .core import (
     parse_generalization,
     replay_drift,
 )
+from .security_battery import (
+    SECURITY_BATTERY_V1,
+    ScenarioResult,
+    SecurityBattery,
+    SecurityBatteryError,
+    SecurityBatteryReport,
+    SecurityScenario,
+    grade_security_battery,
+    parse_security_battery,
+)
 
 __all__ = [
     "EvidenceClaim",
     "FreshnessCase",
     "GeneralizationCase",
     "GradeReport",
+    "SECURITY_BATTERY_V1",
+    "ScenarioResult",
+    "SecurityBattery",
+    "SecurityBatteryError",
+    "SecurityBatteryReport",
+    "SecurityScenario",
     "TraceError",
     "grade_evidence",
     "grade_flakiness",
     "grade_freshness",
     "grade_generalization",
     "grade_many",
+    "grade_security_battery",
     "grade_trace",
     "input_hash",
     "load_evidence_claims",
@@ -41,6 +58,7 @@ __all__ = [
     "load_trace",
     "parse_freshness",
     "parse_generalization",
+    "parse_security_battery",
     "replay_drift",
 ]
 __version__ = "0.11.0"
