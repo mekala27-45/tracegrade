@@ -570,3 +570,13 @@ counted, never argument values.
 
 Limits: the graph shows observed flow, not allowed flow. A missing
 transition can be correct behavior for the cases in the cohort.
+
+## State churn
+
+Final state can land right while a key flapped on the way there. State
+churn counts value changes per state key across traces, names keys
+whose value revisits an earlier value, and ranks keys by churn. Keys
+and counts only, never state values.
+
+Limits: churn counts observed turns. A key changed and restored
+between recorded turns is invisible.
