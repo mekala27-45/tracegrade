@@ -33,6 +33,7 @@ from .security_battery import (
     grade_security_battery,
     parse_security_battery,
 )
+from .state_churn import KeyChurn, StateChurnReport, state_churn_report
 
 __all__ = [
     "CallGraphReport",
@@ -41,6 +42,7 @@ __all__ = [
     "FreshnessCase",
     "GeneralizationCase",
     "GradeReport",
+    "KeyChurn",
     "MetricDelta",
     "SECURITY_BATTERY_V1",
     "ScenarioResult",
@@ -48,6 +50,7 @@ __all__ = [
     "SecurityBatteryError",
     "SecurityBatteryReport",
     "SecurityScenario",
+    "StateChurnReport",
     "TraceError",
     "call_graph_report",
     "cohort_regression_gate",
@@ -67,5 +70,6 @@ __all__ = [
     "parse_generalization",
     "parse_security_battery",
     "replay_drift",
+    "state_churn_report",
 ]
 __version__ = "0.11.0"
