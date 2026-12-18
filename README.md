@@ -547,3 +547,15 @@ See ARCHITECTURE.md for design notes and ROADMAP.md for follow up work.
 ## License
 
 MIT. See LICENSE.
+
+## Cohort regression gate
+
+Grading one trace answers whether that run was right. The cohort gate
+compares baseline and candidate grade report sets matched by case id:
+pass rate movement, cases flipped pass to fail and fail to pass,
+cases present on only one side, and watched metric mean deltas. The
+gate fails past the allowed pass rate drop, flip budget, or metric
+tolerance, and every failure names its evidence.
+
+Limits: the gate trusts the passed flag and metrics in each report.
+It compares cohorts, it does not regrade traces.
