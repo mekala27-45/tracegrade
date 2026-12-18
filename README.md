@@ -559,3 +559,14 @@ tolerance, and every failure names its evidence.
 
 Limits: the gate trusts the passed flag and metrics in each report.
 It compares cohorts, it does not regrade traces.
+
+## Tool call graph
+
+Per trace grading says whether each run followed the golden path. The
+call graph counts how tools follow each other across a cohort:
+transition counts, entry and exit tools, self loops, dead ends, and
+expected handoffs that never happen. Only tool names and order are
+counted, never argument values.
+
+Limits: the graph shows observed flow, not allowed flow. A missing
+transition can be correct behavior for the cases in the cohort.
