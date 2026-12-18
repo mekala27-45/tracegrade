@@ -10,6 +10,7 @@ from pathlib import Path
 from .core import (
     TraceError,
     grade_evidence,
+    grade_flakiness,
     grade_many,
     grade_freshness,
     grade_generalization,
@@ -71,6 +72,14 @@ def build_parser() -> argparse.ArgumentParser:
     drift.add_argument("recorded")
     drift.add_argument("replayed")
     drift.add_argument("--json", action="store_true", help="Print the full JSON report")
+
+    flakiness = subparsers.add_parser(
+        "flakiness", help="Grade stability across repeated replay runs"
+    )
+    flakiness.add_argument("recorded")
+    flakiness.add_argument("replays", nargs="+")
+    flakiness.add_argument("--min-clean-rate", type=float, default=1.0)
+    flakiness.add_argument("--json", action="store_true", help="Print the full JSON report")
     return parser
 
 
@@ -244,6 +253,89 @@ def _print_drift(report: dict) -> None:
         )
 
 
+def _print_flakiness(report: dict) -> None:
+    metrics = report["metrics"]
+    runs = metrics["runs"]
+    print(f"trace {report['trace_id']}: {'PASS' if report['passed'] else 'FAIL'}")
+    low, high = metrics["clean_wilson_95"]
+    print(
+        f"runs {runs} clean {metrics['clean_runs']} "
+        f"drifted {metrics['drifted_runs']} "
+        f"clean rate {metrics['clean_rate']:.3f} "
+        f"Wilson 95 [{low:.3f}, {high:.3f}] "
+        f"flaky {report['flaky']}"
+    )
+    print(
+        f"entries total {metrics['entries_total']} "
+        f"mean per run {metrics['mean_entries_per_run']:.3f} "
+        f"min {metrics['min_entries_per_run']} "
+        f"max {metrics['max_entries_per_run']}"
+    )
+    by_kind = metrics["by_kind"]
+    print(
+        "kind "
+        + " ".join(
+            f"{name} {by_kind[name]['entries']} "
+            f"in {by_kind[name]['runs_present']}/{runs} runs"
+            for name in ("missing", "extra", "value_changed", "order_changed")
+        )
+    )
+    by_severity = metrics["by_severity"]
+    print(
+        "severity "
+        + " ".join(
+            f"{name} {by_severity[name]['entries']} "
+            f"in {by_severity[name]['runs_present']}/{runs} runs"
+            for name in ("high", "medium", "low")
+        )
+    )
+    if metrics["non_turn_entries"]:
+        print(
+            f"non turn entries {metrics['non_turn_entries']} "
+            f"in {metrics['non_turn_runs_present']}/{runs} runs"
+        )
+    print(
+        f"turns recorded {metrics['recorded_turns']} "
+        f"stable core {metrics['stable_core_turns']} "
+        f"flaky {metrics['flaky_turns']} "
+        f"persistent drift {metrics['persistent_drift_turns']} "
+        f"mean stability {_rate_text(metrics['mean_turn_stability'])}"
+    )
+    print(f"stable core turns: {', '.join(report['stable_core']) or 'none'}")
+    for row in report["turns"]:
+        if row["classification"] == "stable_core":
+            continue
+        print(
+            f"{row['classification'].replace('_', ' ')} turn {row['turn_id']}: "
+            f"unchanged {row['unchanged_runs']}/{runs} "
+            f"stability {row['stability']:.3f} "
+            f"drifted {row['drifted_runs']} missing {row['missing_runs']} "
+            f"entries {row['entries']}"
+        )
+    for row in report["extra_turns"]:
+        print(
+            f"extra turn {row['turn_id']}: "
+            f"in {row['runs_present']}/{runs} runs "
+            f"{row['classification'].replace('_', ' ')}"
+        )
+    print(
+        f"signatures distinct {metrics['distinct_signatures']} "
+        f"persistent {metrics['persistent_signatures']} "
+        f"intermittent {metrics['intermittent_signatures']} "
+        f"single run {metrics['single_run_signatures']} "
+        f"mean pairwise jaccard {_rate_text(metrics['mean_pairwise_jaccard'])}"
+    )
+    for row in report["signatures"]:
+        if row["runs_present"] < 2:
+            continue
+        print(
+            f"signature {row['classification'].replace('_', ' ')} "
+            f"{row['severity']} {row['kind']} {row['path']}: "
+            f"in {row['runs_present']}/{runs} runs "
+            f"occurrences {row['occurrences']}"
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -309,6 +401,17 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(report, indent=2, sort_keys=True))
             else:
                 _print_drift(report)
+            return 0 if report["passed"] else 1
+        if args.command == "flakiness":
+            report = grade_flakiness(
+                load_trace(Path(args.recorded)),
+                [load_trace(Path(item)) for item in args.replays],
+                args.min_clean_rate,
+            )
+            if args.json:
+                print(json.dumps(report, indent=2, sort_keys=True))
+            else:
+                _print_flakiness(report)
             return 0 if report["passed"] else 1
         golden = load_trace(Path(args.golden))
         if args.command == "grade":

@@ -2256,6 +2256,361 @@ def replay_drift(recorded: Trace, replayed: Trace) -> dict[str, Any]:
     }
 
 
+# --- Flakiness grading across repeated replay runs ---
+
+FLAKINESS_VERSION = 1
+
+
+def _entry_turn_id(path: str, turn_ids: Any) -> str | None:
+    """Attribute a drift entry path to a known turn id.
+
+    Turn ids are arbitrary strings, so attribution matches the longest
+    known ``turns[<id>]`` prefix instead of splitting the path on
+    brackets. Declaration entries such as ``forbidden_calls`` match no
+    turn and return None.
+    """
+    best: str | None = None
+    best_length = -1
+    for turn_id in turn_ids:
+        prefix = f"turns[{turn_id}]"
+        if path == prefix or path.startswith(prefix + "."):
+            if len(prefix) > best_length:
+                best = turn_id
+                best_length = len(prefix)
+    return best
+
+
+def grade_flakiness(
+    recorded: Trace,
+    replays: list[Trace],
+    min_clean_rate: float = 1.0,
+) -> dict[str, Any]:
+    """Grade stability across repeated replays of one recorded trace.
+
+    Each replay is compared with the recording through replay_drift, so
+    normalization, severity, and masking match the single run report.
+    A recorded turn is unchanged in a run when it is present and no
+    drift entry is attributed to it, drifted when it is present with
+    drift, and missing when the replay dropped it. Turn stability is
+    the unchanged share of runs. A turn unchanged in every run is
+    stable core, a turn unchanged in no run is persistent drift, and a
+    turn in between is flaky. Extra turns the recording never had are
+    counted by how many runs added them.
+
+    Drift frequency is reported three ways: entries and runs present
+    per kind and per severity, and per signature, where a signature is
+    one path, kind, and severity. A signature in every run is
+    persistent, in some runs but at least two is intermittent, and in
+    one run is single run. The report is flaky when any signature is
+    absent from at least one run, meaning the drift pattern itself
+    varies; identical drift in every run is systematic, not flaky.
+    Signature keys exclude values, so a field that changes to a new
+    value in every run still reads as one persistent signature.
+
+    The case passes when the clean run rate, the share of replays with
+    no drift at all, meets min_clean_rate. The Wilson interval covers
+    the per run clean probability, with transformed endpoints for clean
+    at least once and clean in all runs under an independence
+    assumption the output states plainly. Mean pairwise Jaccard
+    compares the signature sets of every pair of runs, with two empty
+    sets scoring 1. At least two replays are required, since one run
+    cannot separate flaky from persistent.
+    """
+    if isinstance(min_clean_rate, bool) or not isinstance(
+        min_clean_rate, (int, float)
+    ):
+        raise TraceError("min_clean_rate must be a finite number")
+    if not math.isfinite(min_clean_rate) or not 0.0 <= min_clean_rate <= 1.0:
+        raise TraceError("min_clean_rate must be between 0 and 1")
+    if len(replays) < 2:
+        raise TraceError("at least two replay traces are required")
+
+    runs = len(replays)
+    recorded_ids = [turn.turn_id for turn in recorded.turns]
+    recorded_id_set = set(recorded_ids)
+    turn_stats: dict[str, dict[str, Any]] = {
+        turn.turn_id: {
+            "turn_id": turn.turn_id,
+            "action": turn.action,
+            "present_runs": 0,
+            "missing_runs": 0,
+            "unchanged_runs": 0,
+            "drifted_runs": 0,
+            "entries": 0,
+            "by_kind": {kind: 0 for kind in _DRIFT_KINDS},
+            "severities": set(),
+        }
+        for turn in recorded.turns
+    }
+    extra_stats: dict[str, int] = {}
+    signature_stats: dict[tuple[str, str, str], dict[str, int]] = {}
+    kind_entries = {kind: 0 for kind in _DRIFT_KINDS}
+    kind_runs = {kind: 0 for kind in _DRIFT_KINDS}
+    severity_entries = {severity: 0 for severity in _DRIFT_SEVERITIES}
+    severity_runs = {severity: 0 for severity in _DRIFT_SEVERITIES}
+    non_turn_entries = 0
+    non_turn_runs = 0
+    signature_sets: list[set[tuple[str, str, str]]] = []
+    per_run: list[dict[str, Any]] = []
+    reports: list[dict[str, Any]] = []
+
+    for index, replayed in enumerate(replays, start=1):
+        report = replay_drift(recorded, replayed)
+        reports.append(report)
+        metrics = report["metrics"]
+        per_run.append(
+            {
+                "run": index,
+                "replayed_trace_id": report["replayed_trace_id"],
+                "passed": report["passed"],
+                "entries": metrics["entries"],
+                "by_kind": metrics["by_kind"],
+                "by_severity": metrics["by_severity"],
+                "max_severity": metrics["max_severity"],
+                "matched_turns": metrics["matched_turns"],
+                "unchanged_matched_turns": metrics["unchanged_matched_turns"],
+                "drifted_matched_turns": metrics["drifted_matched_turns"],
+                "input_hash": report["input_hash"],
+            }
+        )
+        replayed_ids = {turn.turn_id for turn in replayed.turns}
+        known_ids = recorded_id_set | replayed_ids
+        drifted_ids: set[str] = set()
+        run_signatures: set[tuple[str, str, str]] = set()
+        run_kinds: set[str] = set()
+        run_severities: set[str] = set()
+        run_non_turn = False
+        for entry in report["entries"]:
+            signature = (entry["path"], entry["kind"], entry["severity"])
+            run_signatures.add(signature)
+            row = signature_stats.setdefault(
+                signature, {"occurrences": 0, "runs_present": 0}
+            )
+            row["occurrences"] += 1
+            kind_entries[entry["kind"]] += 1
+            severity_entries[entry["severity"]] += 1
+            run_kinds.add(entry["kind"])
+            run_severities.add(entry["severity"])
+            turn_id = _entry_turn_id(entry["path"], known_ids)
+            if turn_id is None:
+                non_turn_entries += 1
+                run_non_turn = True
+            elif turn_id in turn_stats:
+                drifted_ids.add(turn_id)
+                stats = turn_stats[turn_id]
+                stats["entries"] += 1
+                stats["by_kind"][entry["kind"]] += 1
+                stats["severities"].add(entry["severity"])
+        for signature in run_signatures:
+            signature_stats[signature]["runs_present"] += 1
+        signature_sets.append(run_signatures)
+        for kind in run_kinds:
+            kind_runs[kind] += 1
+        for severity in run_severities:
+            severity_runs[severity] += 1
+        if run_non_turn:
+            non_turn_runs += 1
+        for turn_id in recorded_ids:
+            stats = turn_stats[turn_id]
+            if turn_id not in replayed_ids:
+                stats["missing_runs"] += 1
+            elif turn_id in drifted_ids:
+                stats["present_runs"] += 1
+                stats["drifted_runs"] += 1
+            else:
+                stats["present_runs"] += 1
+                stats["unchanged_runs"] += 1
+        for turn_id in replayed_ids - recorded_id_set:
+            extra_stats[turn_id] = extra_stats.get(turn_id, 0) + 1
+
+    turns: list[dict[str, Any]] = []
+    stable_core: list[str] = []
+    flaky_turns: list[str] = []
+    persistent_drift_turns: list[str] = []
+    for turn_id in recorded_ids:
+        stats = turn_stats[turn_id]
+        unchanged = stats["unchanged_runs"]
+        if unchanged == runs:
+            classification = "stable_core"
+            stable_core.append(turn_id)
+        elif unchanged == 0:
+            classification = "persistent_drift"
+            persistent_drift_turns.append(turn_id)
+        else:
+            classification = "flaky"
+            flaky_turns.append(turn_id)
+        low, high = wilson_interval(unchanged, runs)
+        turns.append(
+            {
+                "turn_id": turn_id,
+                "action": stats["action"],
+                "runs": runs,
+                "present_runs": stats["present_runs"],
+                "missing_runs": stats["missing_runs"],
+                "unchanged_runs": unchanged,
+                "drifted_runs": stats["drifted_runs"],
+                "stability": unchanged / runs,
+                "stability_wilson_95": [low, high],
+                "classification": classification,
+                "entries": stats["entries"],
+                "by_kind": stats["by_kind"],
+                "max_severity": next(
+                    (
+                        severity
+                        for severity in _DRIFT_SEVERITIES
+                        if severity in stats["severities"]
+                    ),
+                    None,
+                ),
+            }
+        )
+
+    extra_turns = [
+        {
+            "turn_id": turn_id,
+            "runs_present": count,
+            "run_prevalence": count / runs,
+            "classification": (
+                "persistent_extra" if count == runs else "intermittent_extra"
+            ),
+        }
+        for turn_id, count in extra_stats.items()
+    ]
+    extra_turns.sort(key=lambda row: (-row["runs_present"], row["turn_id"]))
+
+    signatures: list[dict[str, Any]] = []
+    for (path, kind, severity), row in signature_stats.items():
+        present = row["runs_present"]
+        if present == runs:
+            classification = "persistent"
+        elif present == 1:
+            classification = "single_run"
+        else:
+            classification = "intermittent"
+        signatures.append(
+            {
+                "path": path,
+                "kind": kind,
+                "severity": severity,
+                "occurrences": row["occurrences"],
+                "runs_present": present,
+                "run_prevalence": present / runs,
+                "classification": classification,
+            }
+        )
+    signatures.sort(
+        key=lambda row: (
+            -row["runs_present"],
+            -row["occurrences"],
+            row["path"],
+            row["kind"],
+            row["severity"],
+        )
+    )
+
+    jaccards: list[float] = []
+    for left in range(runs):
+        for right in range(left + 1, runs):
+            union = signature_sets[left] | signature_sets[right]
+            jaccards.append(
+                len(signature_sets[left] & signature_sets[right]) / len(union)
+                if union
+                else 1.0
+            )
+
+    clean_runs = sum(1 for row in per_run if row["passed"])
+    clean_rate = clean_runs / runs
+    low, high = wilson_interval(clean_runs, runs)
+    entry_counts = [row["entries"] for row in per_run]
+    stabilities = [row["stability"] for row in turns]
+
+    def _frequency(
+        entries_by_name: dict[str, int], runs_by_name: dict[str, int], names: Any
+    ) -> dict[str, Any]:
+        return {
+            name: {
+                "entries": entries_by_name[name],
+                "runs_present": runs_by_name[name],
+                "run_prevalence": runs_by_name[name] / runs,
+                "mean_per_run": entries_by_name[name] / runs,
+            }
+            for name in names
+        }
+
+    return {
+        "trace_id": recorded.trace_id,
+        "passed": clean_rate >= min_clean_rate,
+        "flaky": any(
+            row["classification"] != "persistent" for row in signatures
+        ),
+        "flakiness_version": FLAKINESS_VERSION,
+        "drift_version": DRIFT_VERSION,
+        "min_clean_rate": min_clean_rate,
+        "input_hashes": [row["input_hash"] for row in per_run],
+        "metrics": {
+            "runs": runs,
+            "clean_runs": clean_runs,
+            "drifted_runs": runs - clean_runs,
+            "clean_rate": clean_rate,
+            "clean_wilson_95": [low, high],
+            "clean_at_least_once_observed": clean_runs > 0,
+            "clean_at_least_once_interval": [
+                1.0 - (1.0 - low) ** runs,
+                1.0 - (1.0 - high) ** runs,
+            ],
+            "clean_all_observed": clean_runs == runs,
+            "clean_all_interval": [low**runs, high**runs],
+            "entries_total": sum(entry_counts),
+            "mean_entries_per_run": sum(entry_counts) / runs,
+            "min_entries_per_run": min(entry_counts),
+            "max_entries_per_run": max(entry_counts),
+            "by_kind": _frequency(kind_entries, kind_runs, _DRIFT_KINDS),
+            "by_severity": _frequency(
+                severity_entries, severity_runs, _DRIFT_SEVERITIES
+            ),
+            "non_turn_entries": non_turn_entries,
+            "non_turn_runs_present": non_turn_runs,
+            "recorded_turns": len(recorded_ids),
+            "stable_core_turns": len(stable_core),
+            "flaky_turns": len(flaky_turns),
+            "persistent_drift_turns": len(persistent_drift_turns),
+            "stable_core_rate": _ratio(len(stable_core), len(recorded_ids)),
+            "mean_turn_stability": (
+                sum(stabilities) / len(stabilities) if stabilities else None
+            ),
+            "extra_turn_ids": len(extra_turns),
+            "extra_turn_occurrences": sum(extra_stats.values()),
+            "distinct_signatures": len(signatures),
+            "persistent_signatures": sum(
+                1 for row in signatures if row["classification"] == "persistent"
+            ),
+            "intermittent_signatures": sum(
+                1
+                for row in signatures
+                if row["classification"] == "intermittent"
+            ),
+            "single_run_signatures": sum(
+                1 for row in signatures if row["classification"] == "single_run"
+            ),
+            "mean_pairwise_jaccard": (
+                sum(jaccards) / len(jaccards) if jaccards else None
+            ),
+        },
+        "turns": turns,
+        "stable_core": stable_core,
+        "flaky_turns": flaky_turns,
+        "persistent_drift_turns": persistent_drift_turns,
+        "extra_turns": extra_turns,
+        "signatures": signatures,
+        "per_run": per_run,
+        "reports": reports,
+        "independence_assumption": (
+            "Transformed intervals assume independent runs. Shared seeds, cache, "
+            "or state break that assumption."
+        ),
+    }
+
+
 # --- Evidence freshness and risk aware decision grading ---
 
 DECISIONS = ("act", "verify", "clarify", "abstain")

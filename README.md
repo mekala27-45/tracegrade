@@ -24,6 +24,7 @@ Final state scoring can hide a wrong action that later gets corrected. Per turn 
 - Prerequisite frontier grading for tool discovery: on frontier selection rate, off frontier selections with reasons, frontier coverage of golden tools, recovery after a jump, and exposed tools that were never selected
 - Frontier repeat analysis: per run on frontier rates, frontier clean counts with clean at least once and clean all, and stability of off frontier selections across runs
 - Replay drift report: recorded versus replayed trace compared field by field, with missing, extra, value changed, and order changed entries, severity, summary counts, and sensitive values masked
+- Replay flakiness grading: repeated replays of one recording graded for per turn stability, stable core versus flaky versus persistent drift turns, drift kind and signature frequency, and clean run rate
 
 ## Quick start
 
@@ -39,6 +40,7 @@ PYTHONPATH=src python3 -m tracegrade grade examples/writes-golden.json examples/
 PYTHONPATH=src python3 -m tracegrade grade examples/frontier-golden.json examples/frontier-candidate.json
 PYTHONPATH=src python3 -m tracegrade repeat examples/frontier-golden.json examples/frontier-candidate.json examples/frontier-candidate-clean.json examples/frontier-candidate-early.json
 PYTHONPATH=src python3 -m tracegrade replay-drift examples/replay-recorded.json examples/replay-replayed.json
+PYTHONPATH=src python3 -m tracegrade flakiness examples/replay-recorded.json examples/replay-run-clean.json examples/replay-replayed.json examples/replay-run-late.json
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
@@ -403,9 +405,45 @@ Rules:
 - The summary counts entries by kind and by severity, names the maximum severity, and counts recorded, replayed, matched, drifted matched, and unchanged matched turns. JSON output carries the same counts under `metrics` with the full entry list. The report also carries the input hash binding both traces, so an order only drift can share a hash with the recording because the canonical form sorts unordered sets.
 - Exit code is 0 when the replay matches the recording, 1 when any drift entry exists, and 2 for invalid input or a file error.
 
+## Replay flakiness grading
+
+One drifted replay does not say whether the drift is systematic or intermittent. The flakiness command grades repeated replays of the same recording, running the replay drift comparison once per run and aggregating the results:
+
+```bash
+PYTHONPATH=src python3 -m tracegrade flakiness examples/replay-recorded.json examples/replay-run-clean.json examples/replay-replayed.json examples/replay-run-late.json
+```
+
+Verified output:
+
+```text
+trace replay-booking: FAIL
+runs 3 clean 1 drifted 2 clean rate 0.333 Wilson 95 [0.061, 0.792] flaky True
+entries total 6 mean per run 2.000 min 0 max 4
+kind missing 0 in 0/3 runs extra 1 in 1/3 runs value_changed 5 in 2/3 runs order_changed 0 in 0/3 runs
+severity high 3 in 2/3 runs medium 3 in 2/3 runs low 0 in 0/3 runs
+turns recorded 2 stable core 1 flaky 1 persistent drift 0 mean stability 0.667
+stable core turns: t1
+flaky turn t2: unchanged 1/3 stability 0.333 drifted 2 missing 0 entries 6
+signatures distinct 4 persistent 0 intermittent 2 single run 2 mean pairwise jaccard 0.167
+signature intermittent high value_changed turns[t2].calls[book_slot].args.time: in 2/3 runs occurrences 2
+signature intermittent medium value_changed turns[t2].state.booked: in 2/3 runs occurrences 2
+```
+
+The search turn reproduced in every run, so it is stable core. The booking turn drifted in two of three runs, so it is flaky, and the late booking time plus the booked state are the recurring intermittent signatures. The reminder flag and the rotated key value from the single replay drift example each appear in one run only, so they count as single run signatures and stay out of the text summary.
+
+Rules:
+
+- At least two replays are required, since one run cannot separate flaky from persistent. Each replay must keep the recorded turn ids, for the same reason as the replay drift report.
+- Per recorded turn, a run counts as unchanged when the turn is present with no attributed drift entry, drifted when it is present with drift, and missing when the replay dropped it. Stability is the unchanged share of runs, with a Wilson interval. A turn unchanged in every run is stable core, unchanged in no run is persistent drift, and in between is flaky. Extra turns the recording never had are listed by runs present as persistent extra or intermittent extra. Declaration drift such as a changed forbidden call list belongs to no turn and counts separately as non turn entries.
+- Drift frequency prints per kind and per severity as total entries plus runs present, and per signature, where a signature is one path, kind, and severity. A signature in every run is persistent, in some runs but at least two is intermittent, and in one run is single run. Recurring signatures print in text; JSON carries every signature sorted by runs present, then occurrences, then path. Mean pairwise Jaccard compares the signature sets of every pair of runs, with two empty sets scoring 1.
+- The report is flaky when any signature is absent from at least one run, meaning the drift pattern itself varies across runs. Identical drift in every run is systematic rather than flaky, even though no run is clean. Signature keys exclude values, so a field that changes to a new value in every run still reads as one persistent signature.
+- The case passes when the clean run rate, the share of replays with no drift at all, meets `--min-clean-rate`, which defaults to 1. The Wilson interval covers the per run clean probability, and JSON also carries transformed clean at least once and clean in all runs intervals under a stated independence assumption. Shared seeds, cache, or state across runs break that assumption.
+- JSON output carries the full per run drift reports with masked values, per run summaries with input hashes, per turn stability rows in recorded order, stable core, flaky, and persistent drift turn lists, extra turns, and signatures. The summary is deterministic for a fixed input order. Exit code is 0 when the clean rate meets the threshold, 1 below it, and 2 for invalid input, fewer than two replays, or a file error.
+
 ## Limits
 
 - Replay drift matches turns by id only. A replay that regenerates turn ids reports every turn as missing and extra instead of comparing fields, and volatile fields such as timestamps report as value drift because there is no ignore list yet. Severity is a fixed policy by field class, not a judgment about whether a given change matters for a given task.
+- Flakiness grading inherits the turn id matching above, so regenerated ids read as every recorded turn missing and every replayed turn extra in every run. Signatures key on path, kind, and severity only, so value churn at one field reads as persistent drift rather than flakiness, and small run counts make stable core, flaky, and persistent labels coarse. The clean rate gate treats a run with one low severity entry the same as a run with many high severity entries; the per turn and per signature breakdowns carry that detail.
 - State diff is top level by key. Nested values compare as whole values.
 - Volatile fields such as timestamps and generated ids need removal before grading. There is no ignore list yet.
 - Argument matching is exact after normalization. There is no float tolerance or per field policy yet.
