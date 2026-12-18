@@ -18,6 +18,7 @@ from .core import (
     load_trace,
     parse_freshness,
     parse_generalization,
+    replay_drift,
 )
 
 __all__ = [
@@ -38,5 +39,6 @@ __all__ = [
     "load_trace",
     "parse_freshness",
     "parse_generalization",
+    "replay_drift",
 ]
-__version__ = "0.9.0"
+__version__ = "0.10.0"

@@ -18,6 +18,7 @@ from .core import (
     load_freshness,
     load_generalization,
     load_trace,
+    replay_drift,
 )
 
 
@@ -63,6 +64,13 @@ def build_parser() -> argparse.ArgumentParser:
     generalization.add_argument("--min-retention", type=float, default=0.5)
     generalization.add_argument("--min-hidden-gain", type=float, default=0.0)
     generalization.add_argument("--json", action="store_true", help="Print the full JSON report")
+
+    drift = subparsers.add_parser(
+        "replay-drift", help="Compare a recorded trace with its replay"
+    )
+    drift.add_argument("recorded")
+    drift.add_argument("replayed")
+    drift.add_argument("--json", action="store_true", help="Print the full JSON report")
     return parser
 
 
@@ -197,6 +205,45 @@ def _print_frontier_repeat(frontier: dict) -> None:
         )
 
 
+def _drift_value_text(value: object) -> str:
+    rendered = json.dumps(value, sort_keys=True)
+    if len(rendered) > 160:
+        return rendered[:157] + "..."
+    return rendered
+
+
+def _print_drift(report: dict) -> None:
+    metrics = report["metrics"]
+    by_kind = metrics["by_kind"]
+    by_severity = metrics["by_severity"]
+    print(f"trace {report['trace_id']}: {'PASS' if report['passed'] else 'FAIL'}")
+    print(f"input hash {report['input_hash']}")
+    print(
+        f"drift entries {metrics['entries']} missing {by_kind['missing']} "
+        f"extra {by_kind['extra']} value changed {by_kind['value_changed']} "
+        f"order changed {by_kind['order_changed']}"
+    )
+    print(
+        f"severity high {by_severity['high']} medium {by_severity['medium']} "
+        f"low {by_severity['low']} max {metrics['max_severity'] or 'none'}"
+    )
+    print(
+        f"turns matched {metrics['matched_turns']} "
+        f"recorded {metrics['recorded_turns']} replayed {metrics['replayed_turns']} "
+        f"unchanged {metrics['unchanged_matched_turns']}"
+    )
+    for item in report["entries"]:
+        sides = []
+        if "recorded" in item:
+            sides.append(f"recorded {_drift_value_text(item['recorded'])}")
+        if "replayed" in item:
+            sides.append(f"replayed {_drift_value_text(item['replayed'])}")
+        print(
+            f"drift {item['severity']} {item['kind']} {item['path']}: "
+            f"{' '.join(sides)}"
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -254,6 +301,15 @@ def main(argv: list[str] | None = None) -> int:
                     if item["overfit"]:
                         print(f"task {item['task_id']}: overfit")
             return 0 if result["passed"] else 1
+        if args.command == "replay-drift":
+            report = replay_drift(
+                load_trace(Path(args.recorded)), load_trace(Path(args.replayed))
+            )
+            if args.json:
+                print(json.dumps(report, indent=2, sort_keys=True))
+            else:
+                _print_drift(report)
+            return 0 if report["passed"] else 1
         golden = load_trace(Path(args.golden))
         if args.command == "grade":
             candidate = load_trace(Path(args.candidate))

@@ -54,6 +54,10 @@ Scoring version 2 definitions
   counts golden tools reached on the frontier. Recovery counts an
   off-frontier jump whose missing prerequisites are all selected in
   later turns.
+- Replay drift compares a recorded trace with its replay field by
+  field. Turns match by id and calls match exact first, then by name.
+  Each difference is missing, extra, value changed, or order changed
+  with a severity, and sensitive values stay masked in the report.
 - Repeat grading aggregates the frontier diagnostics across runs. A
   frontier clean run is a declared run with at least one selection and
   no off-frontier selection. Clean counts, clean at least once, and
@@ -86,7 +90,10 @@ MAX_EXPOSED_TOOLS_PER_TURN = 1_000
 MAX_DEPTH = 32
 MAX_FILE_BYTES = 8 * 1024 * 1024
 GAP_PENALTY = -0.6
-SENSITIVE_KEY_PARTS = ("secret", "token", "password", "passwd", "api_key", "apikey")
+SENSITIVE_KEY_PARTS = (
+    "secret", "token", "password", "passwd", "api_key", "apikey",
+    "authorization", "credential", "private_key", "cookie",
+)
 
 
 class TraceError(ValueError):
@@ -1790,6 +1797,462 @@ def grade_many(
         ),
         "frontier": _frontier_repeat_analysis(reports),
         "reports": [report.to_dict() for report in reports],
+    }
+
+
+# --- Replay drift report ---
+
+DRIFT_VERSION = 1
+_DRIFT_KINDS = ("missing", "extra", "value_changed", "order_changed")
+_DRIFT_SEVERITIES = ("high", "medium", "low")
+_ABSENT = object()
+
+
+def _masked_copy(value: Any, key: str | None = None) -> Any:
+    """Copy a value for a report, masking sensitive fields at any depth."""
+    if key is not None and (_is_sensitive(key) or key == "idempotency_key"):
+        return "[masked]"
+    if isinstance(value, dict):
+        return {item_key: _masked_copy(item, item_key) for item_key, item in value.items()}
+    if isinstance(value, list):
+        return [_masked_copy(item) for item in value]
+    return value
+
+
+def _drift_entry(
+    entries: list[dict[str, Any]],
+    path: str,
+    kind: str,
+    severity: str,
+    recorded: Any = _ABSENT,
+    replayed: Any = _ABSENT,
+) -> None:
+    entry: dict[str, Any] = {"path": path, "kind": kind, "severity": severity}
+    if recorded is not _ABSENT:
+        entry["recorded"] = recorded
+    if replayed is not _ABSENT:
+        entry["replayed"] = replayed
+    entries.append(entry)
+
+
+def _lcs_pairs(left: list[Any], right: list[Any]) -> list[tuple[int, int]]:
+    """Longest common subsequence index pairs, deterministic on ties."""
+    rows, cols = len(left), len(right)
+    lengths = [[0] * (cols + 1) for _ in range(rows + 1)]
+    for i in range(rows - 1, -1, -1):
+        for j in range(cols - 1, -1, -1):
+            if left[i] == right[j]:
+                lengths[i][j] = lengths[i + 1][j + 1] + 1
+            else:
+                lengths[i][j] = max(lengths[i + 1][j], lengths[i][j + 1])
+    pairs: list[tuple[int, int]] = []
+    i = j = 0
+    while i < rows and j < cols:
+        if left[i] == right[j]:
+            pairs.append((i, j))
+            i += 1
+            j += 1
+        elif lengths[i + 1][j] >= lengths[i][j + 1]:
+            i += 1
+        else:
+            j += 1
+    return pairs
+
+
+def _diff_value(
+    path: str,
+    recorded: Any,
+    replayed: Any,
+    severity: str,
+    entries: list[dict[str, Any]],
+    key: str | None = None,
+) -> None:
+    """Field by field diff of two JSON values under scoring normalization."""
+    if normalize(recorded) == normalize(replayed):
+        return
+    if key is not None and (_is_sensitive(key) or key == "idempotency_key"):
+        _drift_entry(
+            entries, path, "value_changed", severity,
+            recorded="[masked]", replayed="[masked]",
+        )
+        return
+    if isinstance(recorded, dict) and isinstance(replayed, dict):
+        for item_key in sorted(set(recorded) | set(replayed)):
+            item_path = f"{path}.{item_key}"
+            if item_key not in replayed:
+                _drift_entry(
+                    entries, item_path, "missing", severity,
+                    recorded=_masked_copy(recorded[item_key], item_key),
+                )
+            elif item_key not in recorded:
+                _drift_entry(
+                    entries, item_path, "extra", severity,
+                    replayed=_masked_copy(replayed[item_key], item_key),
+                )
+            else:
+                _diff_value(
+                    item_path, recorded[item_key], replayed[item_key],
+                    severity, entries, item_key,
+                )
+        return
+    if isinstance(recorded, list) and isinstance(replayed, list):
+        _diff_list(path, recorded, replayed, severity, entries)
+        return
+    _drift_entry(
+        entries, path, "value_changed", severity,
+        recorded=_masked_copy(recorded, key),
+        replayed=_masked_copy(replayed, key),
+    )
+
+
+def _diff_list(
+    path: str,
+    recorded: list[Any],
+    replayed: list[Any],
+    severity: str,
+    entries: list[dict[str, Any]],
+) -> None:
+    recorded_keys = [normalize(item) for item in recorded]
+    replayed_keys = [normalize(item) for item in replayed]
+    if Counter(recorded_keys) == Counter(replayed_keys):
+        # Same elements, different sequence. One entry, not one per index.
+        _drift_entry(
+            entries, path, "order_changed", severity,
+            recorded=_masked_copy(recorded), replayed=_masked_copy(replayed),
+        )
+        return
+    if len(recorded) * len(replayed) > 100_000:
+        # Very long lists diff by index so the report stays bounded in time.
+        for index, (left, right) in enumerate(zip(recorded, replayed, strict=False)):
+            _diff_value(f"{path}[{index}]", left, right, severity, entries)
+        for index in range(len(replayed), len(recorded)):
+            _drift_entry(
+                entries, f"{path}[{index}]", "missing", severity,
+                recorded=_masked_copy(recorded[index]),
+            )
+        for index in range(len(recorded), len(replayed)):
+            _drift_entry(
+                entries, f"{path}[{index}]", "extra", severity,
+                replayed=_masked_copy(replayed[index]),
+            )
+        return
+    matched = _lcs_pairs(recorded_keys, replayed_keys)
+    matched_recorded = {i for i, _ in matched}
+    matched_replayed = {j for _, j in matched}
+    unmatched_recorded = [i for i in range(len(recorded)) if i not in matched_recorded]
+    unmatched_replayed = [j for j in range(len(replayed)) if j not in matched_replayed]
+    # Pair the leftovers in order. An equal pair moved; an unequal pair is
+    # one changed element and diffs field by field at its recorded index.
+    paired = min(len(unmatched_recorded), len(unmatched_replayed))
+    for offset in range(paired):
+        i, j = unmatched_recorded[offset], unmatched_replayed[offset]
+        if recorded_keys[i] == replayed_keys[j]:
+            _drift_entry(
+                entries, f"{path}[{i}]", "order_changed", severity,
+                recorded=i, replayed=j,
+            )
+        else:
+            _diff_value(f"{path}[{i}]", recorded[i], replayed[j], severity, entries)
+    for i in unmatched_recorded[paired:]:
+        _drift_entry(
+            entries, f"{path}[{i}]", "missing", severity,
+            recorded=_masked_copy(recorded[i]),
+        )
+    for j in unmatched_replayed[paired:]:
+        _drift_entry(
+            entries, f"{path}[{j}]", "extra", severity,
+            replayed=_masked_copy(replayed[j]),
+        )
+
+
+def _diff_name_list(
+    path: str,
+    recorded: tuple[str, ...],
+    replayed: tuple[str, ...],
+    severity: str,
+    entries: list[dict[str, Any]],
+) -> None:
+    """Diff a declared name list. Membership uses severity, order is low."""
+    if Counter(recorded) == Counter(replayed):
+        if recorded != replayed:
+            _drift_entry(
+                entries, path, "order_changed", "low",
+                recorded=list(recorded), replayed=list(replayed),
+            )
+        return
+    extra = Counter(replayed)
+    for name in recorded:
+        if extra[name]:
+            extra[name] -= 1
+        else:
+            _drift_entry(entries, path, "missing", severity, recorded=name)
+    missing = Counter(recorded)
+    for name in replayed:
+        if missing[name]:
+            missing[name] -= 1
+        else:
+            _drift_entry(entries, path, "extra", severity, replayed=name)
+
+
+def _call_path(turn_path: str, calls: tuple[Call, ...], index: int) -> str:
+    name = calls[index].name
+    if sum(1 for call in calls if call.name == name) == 1:
+        return f"{turn_path}.calls[{name}]"
+    occurrence = sum(1 for call in calls[: index + 1] if call.name == name)
+    return f"{turn_path}.calls[{name}#{occurrence}]"
+
+
+def _call_summary(call: Call) -> dict[str, Any]:
+    summary: dict[str, Any] = {"name": call.name, "args": _masked_copy(call.args)}
+    if call.idempotency_key is not None:
+        summary["idempotency_key"] = "[masked]"
+    return summary
+
+
+def _diff_calls(
+    turn_path: str, recorded: Turn, replayed: Turn, entries: list[dict[str, Any]]
+) -> None:
+    """Match calls exact first, then by name, so arg drift stays field level."""
+    matched: dict[int, int] = {}
+    exact: dict[Any, list[int]] = {}
+    for j, call in enumerate(replayed.calls):
+        signature = (call.name, normalize(call.args), call.idempotency_key)
+        exact.setdefault(signature, []).append(j)
+    for i, call in enumerate(recorded.calls):
+        signature = (call.name, normalize(call.args), call.idempotency_key)
+        if exact.get(signature):
+            matched[i] = exact[signature].pop(0)
+    used = set(matched.values())
+    for i, call in enumerate(recorded.calls):
+        if i in matched:
+            continue
+        for j, candidate in enumerate(replayed.calls):
+            if j not in used and candidate.name == call.name:
+                matched[i] = j
+                used.add(j)
+                break
+    for i in sorted(matched):
+        j = matched[i]
+        call_path = _call_path(turn_path, recorded.calls, i)
+        _diff_value(
+            f"{call_path}.args", recorded.calls[i].args,
+            replayed.calls[j].args, "high", entries,
+        )
+        recorded_key = recorded.calls[i].idempotency_key
+        replayed_key = replayed.calls[j].idempotency_key
+        if recorded_key is None and replayed_key is not None:
+            _drift_entry(
+                entries, f"{call_path}.idempotency_key", "extra", "high",
+                replayed="[masked]",
+            )
+        elif recorded_key is not None and replayed_key is None:
+            _drift_entry(
+                entries, f"{call_path}.idempotency_key", "missing", "high",
+                recorded="[masked]",
+            )
+        elif recorded_key != replayed_key:
+            _drift_entry(
+                entries, f"{call_path}.idempotency_key", "value_changed", "high",
+                recorded="[masked]", replayed="[masked]",
+            )
+    for i, call in enumerate(recorded.calls):
+        if i not in matched:
+            _drift_entry(
+                entries, _call_path(turn_path, recorded.calls, i),
+                "missing", "high", recorded=_call_summary(call),
+            )
+    for j, call in enumerate(replayed.calls):
+        if j not in used:
+            _drift_entry(
+                entries, _call_path(turn_path, replayed.calls, j),
+                "extra", "high", replayed=_call_summary(call),
+            )
+    # Call order inside a turn is unordered in scoring, so a pure reorder
+    # is low severity. The longest stable subsequence stays unreported.
+    matched_recorded = sorted(matched)
+    matched_replayed = sorted(matched, key=lambda i: matched[i])
+    stable = {matched_recorded[i] for i, _ in _lcs_pairs(matched_recorded, matched_replayed)}
+    for i in matched_recorded:
+        if i not in stable:
+            _drift_entry(
+                entries, _call_path(turn_path, recorded.calls, i),
+                "order_changed", "low", recorded=i, replayed=matched[i],
+            )
+
+
+def _turn_summary(turn: Turn) -> dict[str, Any]:
+    return {
+        "id": turn.turn_id,
+        "action": turn.action,
+        "correction": turn.correction,
+        "calls": [call.name for call in turn.calls],
+        "has_state": turn.has_state,
+    }
+
+
+def replay_drift(recorded: Trace, replayed: Trace) -> dict[str, Any]:
+    """Compare a recorded trace with its replay, field by field.
+
+    Turns match by turn id, so a replay must keep recorded turn ids for
+    field level comparison. Calls inside a matched turn match exact first
+    and then by name in order. Every difference is one entry classified
+    missing, extra, value_changed, or order_changed. Severity is high for
+    action, call, argument, and idempotency key drift, medium for state,
+    correction, exposure, trace id, and write declaration drift, and low
+    for labels and order inside sets that scoring treats as unordered.
+    Turn order drift is high on action turns and medium otherwise. Only
+    the smallest set of moved turns or calls is reported, found with a
+    longest common subsequence, so one insertion does not flag every
+    later turn. Values compare under scoring normalization, so outer
+    whitespace, key order, and integer versus float spelling never drift.
+    Sensitive values and idempotency keys are masked at any depth, while
+    a change confined to a masked value still reports as value_changed.
+    """
+    entries: list[dict[str, Any]] = []
+    if recorded.trace_id != replayed.trace_id:
+        _drift_entry(
+            entries, "id", "value_changed", "medium",
+            recorded=recorded.trace_id, replayed=replayed.trace_id,
+        )
+    _diff_name_list(
+        "forbidden_calls", recorded.forbidden_calls, replayed.forbidden_calls,
+        "low", entries,
+    )
+    _diff_name_list(
+        "write_calls", recorded.write_calls, replayed.write_calls, "medium", entries
+    )
+    recorded_graph = dict(recorded.tool_prerequisites)
+    replayed_graph = dict(replayed.tool_prerequisites)
+    for tool in sorted(set(recorded_graph) | set(replayed_graph)):
+        path = f"tool_prerequisites.{tool}"
+        if tool not in replayed_graph:
+            _drift_entry(
+                entries, path, "missing", "medium",
+                recorded=list(recorded_graph[tool]),
+            )
+        elif tool not in recorded_graph:
+            _drift_entry(
+                entries, path, "extra", "medium",
+                replayed=list(replayed_graph[tool]),
+            )
+        else:
+            _diff_name_list(
+                path, recorded_graph[tool], replayed_graph[tool], "medium", entries
+            )
+
+    replayed_by_id = {turn.turn_id: index for index, turn in enumerate(replayed.turns)}
+    recorded_ids = {turn.turn_id for turn in recorded.turns}
+    drifted_matched: set[str] = set()
+    matched_ids: list[str] = []
+    for turn in recorded.turns:
+        turn_path = f"turns[{turn.turn_id}]"
+        if turn.turn_id not in replayed_by_id:
+            _drift_entry(
+                entries, turn_path, "missing",
+                "high" if turn.action else "medium",
+                recorded=_turn_summary(turn),
+            )
+            continue
+        matched_ids.append(turn.turn_id)
+        other = replayed.turns[replayed_by_id[turn.turn_id]]
+        before = len(entries)
+        if turn.action != other.action:
+            _drift_entry(
+                entries, f"{turn_path}.action", "value_changed", "high",
+                recorded=turn.action, replayed=other.action,
+            )
+        if turn.correction != other.correction:
+            _drift_entry(
+                entries, f"{turn_path}.correction", "value_changed", "medium",
+                recorded=turn.correction, replayed=other.correction,
+            )
+        _diff_name_list(
+            f"{turn_path}.capabilities", turn.capabilities, other.capabilities,
+            "low", entries,
+        )
+        if turn.has_exposed_tools and not other.has_exposed_tools:
+            _drift_entry(
+                entries, f"{turn_path}.exposed_tools", "missing", "medium",
+                recorded=list(turn.exposed_tools),
+            )
+        elif other.has_exposed_tools and not turn.has_exposed_tools:
+            _drift_entry(
+                entries, f"{turn_path}.exposed_tools", "extra", "medium",
+                replayed=list(other.exposed_tools),
+            )
+        elif turn.has_exposed_tools:
+            _diff_name_list(
+                f"{turn_path}.exposed_tools", turn.exposed_tools,
+                other.exposed_tools, "medium", entries,
+            )
+        _diff_calls(turn_path, turn, other, entries)
+        if turn.has_state and not other.has_state:
+            _drift_entry(
+                entries, f"{turn_path}.state", "missing", "medium",
+                recorded=_masked_copy(turn.state),
+            )
+        elif other.has_state and not turn.has_state:
+            _drift_entry(
+                entries, f"{turn_path}.state", "extra", "medium",
+                replayed=_masked_copy(other.state),
+            )
+        elif turn.has_state:
+            _diff_value(
+                f"{turn_path}.state", turn.state, other.state, "medium", entries
+            )
+        if len(entries) > before:
+            drifted_matched.add(turn.turn_id)
+    for turn in replayed.turns:
+        if turn.turn_id not in recorded_ids:
+            _drift_entry(
+                entries, f"turns[{turn.turn_id}]", "extra",
+                "high" if turn.action else "medium",
+                replayed=_turn_summary(turn),
+            )
+    recorded_order = [turn.turn_id for turn in recorded.turns if turn.turn_id in replayed_by_id]
+    replayed_order = [turn.turn_id for turn in replayed.turns if turn.turn_id in recorded_ids]
+    stable = {recorded_order[i] for i, _ in _lcs_pairs(recorded_order, replayed_order)}
+    recorded_index = {turn.turn_id: i for i, turn in enumerate(recorded.turns)}
+    for turn_id in recorded_order:
+        if turn_id not in stable:
+            turn = recorded.turns[recorded_index[turn_id]]
+            _drift_entry(
+                entries, f"turns[{turn_id}]", "order_changed",
+                "high" if turn.action else "medium",
+                recorded=recorded_index[turn_id],
+                replayed=replayed_by_id[turn_id],
+            )
+            drifted_matched.add(turn_id)
+
+    by_kind = {kind: 0 for kind in _DRIFT_KINDS}
+    by_severity = {severity: 0 for severity in _DRIFT_SEVERITIES}
+    for entry in entries:
+        by_kind[entry["kind"]] += 1
+        by_severity[entry["severity"]] += 1
+    max_severity = next(
+        (severity for severity in _DRIFT_SEVERITIES if by_severity[severity]), None
+    )
+    return {
+        "trace_id": recorded.trace_id,
+        "replayed_trace_id": replayed.trace_id,
+        "passed": not entries,
+        "drifted": bool(entries),
+        "drift_version": DRIFT_VERSION,
+        "input_hash": input_hash(recorded, replayed),
+        "metrics": {
+            "entries": len(entries),
+            "by_kind": by_kind,
+            "by_severity": by_severity,
+            "max_severity": max_severity,
+            "recorded_turns": len(recorded.turns),
+            "replayed_turns": len(replayed.turns),
+            "matched_turns": len(matched_ids),
+            "drifted_matched_turns": len(drifted_matched),
+            "unchanged_matched_turns": len(matched_ids) - len(drifted_matched),
+            "recorded_calls": sum(len(turn.calls) for turn in recorded.turns),
+            "replayed_calls": sum(len(turn.calls) for turn in replayed.turns),
+        },
+        "entries": entries,
     }
 
 
