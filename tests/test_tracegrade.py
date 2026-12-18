@@ -14,6 +14,7 @@ from tracegrade import (
     load_evidence_claims,
     load_freshness,
     load_trace,
+    replay_drift,
 )
 from tracegrade.core import (
     parse_evidence_claims,
@@ -1482,6 +1483,328 @@ class InputHashTests(unittest.TestCase):
         )
         self.assertNotEqual(evidence["input_hash"], changed_claim["input_hash"])
 
+
+
+class ReplayDriftTests(unittest.TestCase):
+    def test_identical_and_normalized_replay_has_no_drift(self):
+        recorded = trace([action("t1", args={"patient": " Maya Rao ", "seats": 2})])
+        replayed = trace([action("t1", args={"seats": 2.0, "patient": "Maya Rao"})])
+        report = replay_drift(recorded, replayed)
+        self.assertTrue(report["passed"])
+        self.assertFalse(report["drifted"])
+        self.assertEqual(report["entries"], [])
+        self.assertEqual(
+            report["metrics"]["by_kind"],
+            {"missing": 0, "extra": 0, "value_changed": 0, "order_changed": 0},
+        )
+        self.assertIsNone(report["metrics"]["max_severity"])
+        self.assertEqual(report["metrics"]["unchanged_matched_turns"], 1)
+        self.assertEqual(len(report["input_hash"]), 64)
+
+    def test_missing_extra_and_value_changed_fields(self):
+        recorded = trace([action(
+            "t1",
+            args={"patient": "Maya Rao", "time": "10:00", "room": "north"},
+            state={"booked": True, "confirmed": False},
+        )])
+        replayed = trace([action(
+            "t1",
+            args={"patient": "Maya Rao", "time": "11:00", "clinic": "south"},
+            state={"booked": True, "reminder": True},
+        )])
+        report = replay_drift(recorded, replayed)
+        found = {(item["path"], item["kind"], item["severity"]) for item in report["entries"]}
+        self.assertEqual(found, {
+            ("turns[t1].calls[book].args.clinic", "extra", "high"),
+            ("turns[t1].calls[book].args.room", "missing", "high"),
+            ("turns[t1].calls[book].args.time", "value_changed", "high"),
+            ("turns[t1].state.confirmed", "missing", "medium"),
+            ("turns[t1].state.reminder", "extra", "medium"),
+        })
+        self.assertEqual(
+            report["metrics"]["by_kind"],
+            {"missing": 2, "extra": 2, "value_changed": 1, "order_changed": 0},
+        )
+        self.assertEqual(
+            report["metrics"]["by_severity"], {"high": 3, "medium": 2, "low": 0}
+        )
+        self.assertEqual(report["metrics"]["max_severity"], "high")
+        time_entry = next(
+            item for item in report["entries"] if item["path"].endswith("args.time")
+        )
+        self.assertEqual(time_entry["recorded"], "10:00")
+        self.assertEqual(time_entry["replayed"], "11:00")
+
+    def test_missing_and_extra_turns_and_calls(self):
+        recorded = trace([action("t1"), action("t2", name="confirm")])
+        replayed = trace([
+            {
+                "id": "t1",
+                "action": True,
+                "calls": [
+                    {"name": "book", "args": {"patient": "Maya Rao"}},
+                    {"name": "send", "args": {}},
+                ],
+            },
+            {"id": "t3", "action": False, "calls": []},
+        ])
+        report = replay_drift(recorded, replayed)
+        found = {(item["path"], item["kind"], item["severity"]) for item in report["entries"]}
+        self.assertEqual(found, {
+            ("turns[t1].calls[send]", "extra", "high"),
+            ("turns[t2]", "missing", "high"),
+            ("turns[t3]", "extra", "medium"),
+        })
+        self.assertEqual(report["metrics"]["matched_turns"], 1)
+        self.assertEqual(report["metrics"]["drifted_matched_turns"], 1)
+        self.assertEqual(report["metrics"]["recorded_calls"], 2)
+        self.assertEqual(report["metrics"]["replayed_calls"], 2)
+
+    def test_turn_order_change_reports_smallest_moved_set(self):
+        recorded = trace([
+            action("t1"), action("t2", name="confirm"), action("t3", name="lookup"),
+        ])
+        replayed = trace([
+            action("t2", name="confirm"), action("t1"), action("t3", name="lookup"),
+        ])
+        report = replay_drift(recorded, replayed)
+        self.assertEqual(len(report["entries"]), 1)
+        entry = report["entries"][0]
+        self.assertEqual(entry["kind"], "order_changed")
+        self.assertEqual(entry["severity"], "high")
+        self.assertIn(entry["path"], {"turns[t1]", "turns[t2]"})
+        self.assertEqual(report["metrics"]["drifted_matched_turns"], 1)
+
+    def test_inserted_turn_does_not_flag_later_turns_as_moved(self):
+        recorded = trace([action("t1"), action("t2", name="confirm")])
+        replayed = trace([
+            action("t1"),
+            {"id": "tx", "action": False, "calls": []},
+            action("t2", name="confirm"),
+        ])
+        report = replay_drift(recorded, replayed)
+        self.assertEqual([item["kind"] for item in report["entries"]], ["extra"])
+        self.assertEqual(report["entries"][0]["path"], "turns[tx]")
+
+    def test_call_capability_and_list_order_changes(self):
+        recorded = trace([{
+            "id": "t1",
+            "action": True,
+            "capabilities": ["booking", "identity"],
+            "calls": [
+                {"name": "book", "args": {"slots": [1, 2]}},
+                {"name": "confirm", "args": {}},
+            ],
+        }])
+        replayed = trace([{
+            "id": "t1",
+            "action": True,
+            "capabilities": ["identity", "booking"],
+            "calls": [
+                {"name": "confirm", "args": {}},
+                {"name": "book", "args": {"slots": [2, 1]}},
+            ],
+        }])
+        report = replay_drift(recorded, replayed)
+        self.assertEqual(report["metrics"]["by_kind"]["order_changed"], 3)
+        self.assertEqual(
+            report["metrics"]["by_severity"], {"high": 1, "medium": 0, "low": 2}
+        )
+        paths = {item["path"] for item in report["entries"]}
+        self.assertIn("turns[t1].capabilities", paths)
+        self.assertIn("turns[t1].calls[book].args.slots", paths)
+
+    def test_sensitive_values_and_keys_are_masked_at_any_depth(self):
+        recorded = trace([{
+            "id": "t1",
+            "action": True,
+            "calls": [{
+                "name": "book",
+                "args": {
+                    "patient": "Maya Rao",
+                    "api_key": "recorded-secret",
+                    "password": "recorded-password",
+                    "nested": {"authorization": "Bearer recorded", "keep": 1},
+                },
+                "idempotency_key": "recorded-key",
+            }],
+            "state": {"access_token": "recorded-token"},
+        }])
+        replayed = trace([{
+            "id": "t1",
+            "action": True,
+            "calls": [{
+                "name": "book",
+                "args": {
+                    "patient": "Maya Rao",
+                    "api_key": "replayed-secret",
+                    "nested": {"authorization": "Bearer replayed", "keep": 1},
+                },
+                "idempotency_key": "replayed-key",
+            }],
+            "state": {"access_token": "replayed-token"},
+        }])
+        report = replay_drift(recorded, replayed)
+        self.assertEqual(len(report["entries"]), 5)
+        rendered = json.dumps(report)
+        for secret in (
+            "recorded-secret", "replayed-secret", "recorded-password",
+            "Bearer recorded", "Bearer replayed", "recorded-key",
+            "replayed-key", "recorded-token", "replayed-token",
+        ):
+            self.assertNotIn(secret, rendered)
+        for item in report["entries"]:
+            for side in ("recorded", "replayed"):
+                if side in item:
+                    self.assertEqual(item[side], "[masked]")
+
+    def test_declaration_and_trace_id_drift(self):
+        recorded = parse_trace({
+            "id": "task",
+            "forbidden_calls": ["cancel", "refund"],
+            "write_calls": ["book", "charge"],
+            "tool_prerequisites": {"book": ["search"], "confirm": ["book"]},
+            "turns": [],
+        })
+        replayed = parse_trace({
+            "id": "task-2",
+            "forbidden_calls": ["refund", "delete"],
+            "write_calls": ["charge", "book"],
+            "tool_prerequisites": {"book": ["search", "verify"], "send": ["book"]},
+            "turns": [],
+        })
+        report = replay_drift(recorded, replayed)
+        found = {(item["path"], item["kind"]) for item in report["entries"]}
+        self.assertEqual(found, {
+            ("id", "value_changed"),
+            ("forbidden_calls", "missing"),
+            ("forbidden_calls", "extra"),
+            ("write_calls", "order_changed"),
+            ("tool_prerequisites.book", "extra"),
+            ("tool_prerequisites.confirm", "missing"),
+            ("tool_prerequisites.send", "extra"),
+        })
+        self.assertEqual(report["replayed_trace_id"], "task-2")
+
+    def test_list_insertion_and_nested_element_change(self):
+        recorded = trace([action(
+            "t1",
+            args={"items": [{"sku": "a", "qty": 1}, {"sku": "b", "qty": 2}]},
+            state={"tags": ["x", "z"]},
+        )])
+        replayed = trace([action(
+            "t1",
+            args={"items": [{"sku": "a", "qty": 3}, {"sku": "b", "qty": 2}]},
+            state={"tags": ["x", "y", "z"]},
+        )])
+        report = replay_drift(recorded, replayed)
+        found = {(item["path"], item["kind"]) for item in report["entries"]}
+        self.assertEqual(found, {
+            ("turns[t1].calls[book].args.items[0].qty", "value_changed"),
+            ("turns[t1].state.tags[1]", "extra"),
+        })
+
+    def test_state_and_exposure_presence_drift(self):
+        recorded = trace([action(
+            "t1", state={"done": False}, exposed_tools=["book"]
+        )])
+        replayed = trace([action("t1")])
+        report = replay_drift(recorded, replayed)
+        self.assertEqual(
+            {(item["path"], item["kind"]) for item in report["entries"]},
+            {
+                ("turns[t1].exposed_tools", "missing"),
+                ("turns[t1].state", "missing"),
+            },
+        )
+        reverse = replay_drift(replayed, recorded)
+        self.assertEqual(
+            {item["kind"] for item in reverse["entries"]}, {"extra"}
+        )
+
+    def test_action_correction_and_bool_number_type_drift(self):
+        recorded = trace([action("t1", args={"flag": True, "count": 1})])
+        replayed = trace([{
+            "id": "t1",
+            "action": False,
+            "correction": True,
+            "calls": [{"name": "book", "args": {"flag": 1, "count": True}}],
+        }])
+        report = replay_drift(recorded, replayed)
+        found = {(item["path"], item["severity"]) for item in report["entries"]}
+        self.assertEqual(found, {
+            ("turns[t1].action", "high"),
+            ("turns[t1].correction", "medium"),
+            ("turns[t1].calls[book].args.count", "high"),
+            ("turns[t1].calls[book].args.flag", "high"),
+        })
+
+    def test_duplicate_call_names_get_occurrence_paths(self):
+        recorded = trace([{
+            "id": "t1",
+            "action": True,
+            "calls": [
+                {"name": "book", "args": {"time": "10:00"}},
+                {"name": "book", "args": {"time": "11:00"}},
+            ],
+        }])
+        replayed = trace([{
+            "id": "t1",
+            "action": True,
+            "calls": [
+                {"name": "book", "args": {"time": "12:00"}},
+                {"name": "book", "args": {"time": "10:00"}},
+            ],
+        }])
+        report = replay_drift(recorded, replayed)
+        value_entries = [
+            item for item in report["entries"] if item["kind"] == "value_changed"
+        ]
+        self.assertEqual(len(value_entries), 1)
+        self.assertEqual(
+            value_entries[0]["path"], "turns[t1].calls[book#2].args.time"
+        )
+
+    def test_cli_replay_drift_text_json_and_exit_codes(self):
+        import contextlib
+        import io
+
+        from tracegrade.cli import main
+
+        recorded = str(ROOT / "examples" / "replay-recorded.json")
+        replayed = str(ROOT / "examples" / "replay-replayed.json")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(["replay-drift", recorded, replayed])
+        self.assertEqual(code, 1)
+        text = output.getvalue()
+        self.assertIn("trace replay-booking: FAIL", text)
+        self.assertIn("drift entries 4 missing 0 extra 1 value changed 3", text)
+        self.assertIn("severity high 2 medium 2 low 0 max high", text)
+        self.assertIn("[masked]", text)
+        self.assertNotIn("recorded-example-key", text)
+        self.assertNotIn("replayed-example-key", text)
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(["replay-drift", recorded, replayed, "--json"])
+        self.assertEqual(code, 1)
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["metrics"]["entries"], 4)
+        self.assertTrue(payload["drifted"])
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(["replay-drift", recorded, recorded])
+        self.assertEqual(code, 0)
+        self.assertIn("trace replay-booking: PASS", output.getvalue())
+
+        with tempfile.TemporaryDirectory() as directory:
+            bad = Path(directory) / "bad.json"
+            bad.write_text("{not json", encoding="utf-8")
+            with contextlib.redirect_stderr(io.StringIO()):
+                code = main(["replay-drift", recorded, str(bad)])
+        self.assertEqual(code, 2)
 
 
 if __name__ == "__main__":

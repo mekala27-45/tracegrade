@@ -1,0 +1,47 @@
+{
+  "forbidden_calls": [
+    "cancel_booking"
+  ],
+  "id": "replay-booking",
+  "turns": [
+    {
+      "action": true,
+      "calls": [
+        {
+          "args": {
+            "clinic": "north",
+            "date": "2026-12-10"
+          },
+          "name": "search_slots"
+        }
+      ],
+      "id": "t1",
+      "state": {
+        "booked": null,
+        "confirmed": false
+      }
+    },
+    {
+      "action": true,
+      "calls": [
+        {
+          "args": {
+            "api_key": "recorded-example-key",
+            "patient": "Maya Rao",
+            "time": "10:00"
+          },
+          "idempotency_key": "book-maya-1000",
+          "name": "book_slot"
+        }
+      ],
+      "id": "t2",
+      "state": {
+        "booked": "Maya Rao 10:00",
+        "confirmed": false
+      }
+    }
+  ],
+  "write_calls": [
+    "book_slot"
+  ]
+}

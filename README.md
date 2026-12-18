@@ -23,6 +23,7 @@ Final state scoring can hide a wrong action that later gets corrected. Per turn 
 - Write effects under retry: same key replays count once, new key or unkeyed repeats count as duplicate effects, and key conflicts fail as a hard gate
 - Prerequisite frontier grading for tool discovery: on frontier selection rate, off frontier selections with reasons, frontier coverage of golden tools, recovery after a jump, and exposed tools that were never selected
 - Frontier repeat analysis: per run on frontier rates, frontier clean counts with clean at least once and clean all, and stability of off frontier selections across runs
+- Replay drift report: recorded versus replayed trace compared field by field, with missing, extra, value changed, and order changed entries, severity, summary counts, and sensitive values masked
 
 ## Quick start
 
@@ -37,6 +38,7 @@ PYTHONPATH=src python3 -m tracegrade generalization examples/generalization.json
 PYTHONPATH=src python3 -m tracegrade grade examples/writes-golden.json examples/candidate-replay.json
 PYTHONPATH=src python3 -m tracegrade grade examples/frontier-golden.json examples/frontier-candidate.json
 PYTHONPATH=src python3 -m tracegrade repeat examples/frontier-golden.json examples/frontier-candidate.json examples/frontier-candidate-clean.json examples/frontier-candidate-early.json
+PYTHONPATH=src python3 -m tracegrade replay-drift examples/replay-recorded.json examples/replay-replayed.json
 PYTHONPATH=src python3 -m unittest discover -s tests -v
 ```
 
@@ -367,8 +369,43 @@ task extraction: overfit
 
 Retention is hidden gain over starter divided by visible gain over starter. The extraction task gained 25 visible points and lost 2 hidden points, so it overfits outright and fails the case even though mean hidden gain stays positive. A task with no visible gain has no retention and stays out of the mean, counted separately instead of scored as zero or one. The case passes when mean retention meets `--min-retention` (0.5 by default), mean hidden gain is strictly above `--min-hidden-gain` (0 by default), and no task overfits. Reference progress in JSON is hidden gain over the reference gain over starter, and stays null when the reference equals the starter. The caller runs both evaluations; tracegrade only grades the declared scores and never sees hidden inputs.
 
+## Replay drift report
+
+A replay should reproduce the recorded trace. When it does not, a pass or fail grade against a golden trace does not say which field moved. The replay drift command compares the recorded trace with the replayed trace field by field and classifies every difference:
+
+```bash
+PYTHONPATH=src python3 -m tracegrade replay-drift examples/replay-recorded.json examples/replay-replayed.json
+```
+
+Verified output:
+
+```text
+trace replay-booking: FAIL
+input hash 0bd0e887ed052f1347e19252255c11552287bb63f31deb7e7b73061f7c53f65c
+drift entries 4 missing 0 extra 1 value changed 3 order changed 0
+severity high 2 medium 2 low 0 max high
+turns matched 2 recorded 2 replayed 2 unchanged 1
+drift high value_changed turns[t2].calls[book_slot].args.api_key: recorded "[masked]" replayed "[masked]"
+drift high value_changed turns[t2].calls[book_slot].args.time: recorded "10:00" replayed "11:00"
+drift medium value_changed turns[t2].state.booked: recorded "Maya Rao 10:00" replayed "Maya Rao 11:00"
+drift medium extra turns[t2].state.reminder_sent: replayed true
+```
+
+The replay booked an hour later, picked up a reminder flag the recording never had, and rotated the booking key value. The key change still reports, but the value never prints.
+
+Rules:
+
+- Turns match by turn id, so a replay must keep recorded turn ids for field level comparison. A recorded turn with no replayed match is `missing` and a replayed turn with no recorded match is `extra`. Calls inside a matched turn match exact first, then by name in order, so an argument change reports at the argument path instead of as a missing and extra call pair. Repeated call names get occurrence paths such as `calls[book#2]`.
+- Every entry is one of `missing`, `extra`, `value_changed`, or `order_changed`, with a path, a severity, and the recorded and replayed values where that side exists. Nested argument and state objects diff recursively, list insertions and removals align by longest common subsequence so one inserted element does not flag the rest of the list, and a pure reorder of the same elements is one `order_changed` entry.
+- Severity is high for action, call, argument, and idempotency key drift, medium for state, correction, tool exposure, trace id, and write declaration drift, and low for capability tags and order inside sets that scoring treats as unordered, including call order inside a turn and declaration order. Turn order drift is high on action turns and medium otherwise. Only the smallest set of moved turns or calls reports, so one inserted turn does not flag every later turn as moved.
+- Values compare under scoring normalization. Outer whitespace, argument key order, and integer versus float spelling never drift. Booleans never equal numbers, and missing, null, empty string, and empty list stay distinct.
+- Sensitive values and idempotency keys are masked at any depth in text and JSON output, including inside a missing or extra object. A change confined to a masked value still reports as `value_changed`, so masking hides the value, not the drift.
+- The summary counts entries by kind and by severity, names the maximum severity, and counts recorded, replayed, matched, drifted matched, and unchanged matched turns. JSON output carries the same counts under `metrics` with the full entry list. The report also carries the input hash binding both traces, so an order only drift can share a hash with the recording because the canonical form sorts unordered sets.
+- Exit code is 0 when the replay matches the recording, 1 when any drift entry exists, and 2 for invalid input or a file error.
+
 ## Limits
 
+- Replay drift matches turns by id only. A replay that regenerates turn ids reports every turn as missing and extra instead of comparing fields, and volatile fields such as timestamps report as value drift because there is no ignore list yet. Severity is a fixed policy by field class, not a judgment about whether a given change matters for a given task.
 - State diff is top level by key. Nested values compare as whole values.
 - Volatile fields such as timestamps and generated ids need removal before grading. There is no ignore list yet.
 - Argument matching is exact after normalization. There is no float tolerance or per field policy yet.
