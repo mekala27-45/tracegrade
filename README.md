@@ -580,3 +580,13 @@ and counts only, never state values.
 
 Limits: churn counts observed turns. A key changed and restored
 between recorded turns is invisible.
+
+## Error taxonomy
+
+Pass rate says how often traces fail. Taxonomy says how: failure
+reasons ranked across grade reports, share of failing cases, and
+reason cooccurrence. Failing cases with no recorded reason count as
+unspecified instead of vanishing.
+
+Limits: reasons are only as consistent as the graders emitting them.
+Two names for one failure split its count.

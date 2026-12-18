@@ -23,6 +23,7 @@ from .core import (
     parse_generalization,
     replay_drift,
 )
+from .error_taxonomy import ErrorTaxonomyReport, error_taxonomy_report
 from .security_battery import (
     SECURITY_BATTERY_V1,
     ScenarioResult,
@@ -38,6 +39,7 @@ from .state_churn import KeyChurn, StateChurnReport, state_churn_report
 __all__ = [
     "CallGraphReport",
     "CohortGateReport",
+    "ErrorTaxonomyReport",
     "EvidenceClaim",
     "FreshnessCase",
     "GeneralizationCase",
@@ -53,6 +55,7 @@ __all__ = [
     "StateChurnReport",
     "TraceError",
     "call_graph_report",
+    "error_taxonomy_report",
     "cohort_regression_gate",
     "grade_evidence",
     "grade_flakiness",
