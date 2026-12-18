@@ -1,5 +1,6 @@
 """Deterministic grading for fixed tool call traces."""
 
+from .cohort_gate import CohortGateReport, MetricDelta, cohort_regression_gate
 from .core import (
     EvidenceClaim,
     FreshnessCase,
@@ -33,10 +34,12 @@ from .security_battery import (
 )
 
 __all__ = [
+    "CohortGateReport",
     "EvidenceClaim",
     "FreshnessCase",
     "GeneralizationCase",
     "GradeReport",
+    "MetricDelta",
     "SECURITY_BATTERY_V1",
     "ScenarioResult",
     "SecurityBattery",
@@ -44,6 +47,7 @@ __all__ = [
     "SecurityBatteryReport",
     "SecurityScenario",
     "TraceError",
+    "cohort_regression_gate",
     "grade_evidence",
     "grade_flakiness",
     "grade_freshness",
