@@ -2077,5 +2077,263 @@ class FlakinessTests(unittest.TestCase):
         self.assertEqual(code, 2)
 
 
+def budget_trace(usage_rows, budgets=None, trace_id="budget-task"):
+    turns = []
+    for index, usage in enumerate(usage_rows):
+        turn = action(f"t{index + 1}", name=f"step{index + 1}")
+        turn.update(usage)
+        turns.append(turn)
+    data = {"id": trace_id, "turns": turns}
+    if budgets is not None:
+        data["budgets"] = budgets
+    return parse_trace(data)
+
+
+BUDGETS = {
+    "per_turn": {"tokens": 500, "cost_usd": 0.3, "latency_ms": 2000},
+    "total": {"tokens": 1200, "cost_usd": 0.7, "latency_ms": 4500},
+}
+GOLDEN_USAGE = [
+    {"tokens": 300, "cost_usd": 0.18, "latency_ms": 900},
+    {"tokens": 400, "cost_usd": 0.24, "latency_ms": 1200},
+]
+
+
+class BudgetTests(unittest.TestCase):
+    def test_within_budget_and_efficiency_vs_golden(self):
+        golden = budget_trace(GOLDEN_USAGE, BUDGETS)
+        candidate = budget_trace([
+            {"tokens": 350, "cost_usd": 0.21, "latency_ms": 1000},
+            {"tokens": 450, "cost_usd": 0.27, "latency_ms": 1300},
+        ])
+        report = grade_trace(golden, candidate)
+        self.assertTrue(report.passed)
+        budget = report.metrics["budget"]
+        self.assertTrue(budget["declared"])
+        self.assertTrue(budget["within_budget"])
+        self.assertEqual(budget["over_budget_turns"], 0)
+        self.assertEqual(report.over_budget_turns, [])
+        dims = budget["dimensions"]
+        self.assertEqual(dims["tokens"]["golden_total"], 700)
+        self.assertEqual(dims["tokens"]["candidate_total"], 800)
+        self.assertAlmostEqual(dims["tokens"]["efficiency"], 0.875)
+        self.assertAlmostEqual(dims["cost_usd"]["efficiency"], 0.875)
+        self.assertAlmostEqual(dims["latency_ms"]["efficiency"], 2100 / 2300)
+        self.assertAlmostEqual(
+            budget["efficiency_score"], (0.875 + 0.875 + 2100 / 2300) / 3
+        )
+        self.assertEqual(budget["efficiency_dimensions"],
+                         ["tokens", "cost_usd", "latency_ms"])
+        self.assertEqual(budget["worst_dimension"], "tokens")
+        self.assertEqual(dims["tokens"]["total_headroom"], 400)
+        self.assertFalse(dims["tokens"]["total_over_budget"])
+
+    def test_over_budget_turn_fails_gate_despite_correct_calls(self):
+        golden = budget_trace(GOLDEN_USAGE, BUDGETS)
+        candidate = budget_trace([
+            {"tokens": 350, "cost_usd": 0.21, "latency_ms": 1000},
+            {"tokens": 650, "cost_usd": 0.42, "latency_ms": 2600},
+        ])
+        report = grade_trace(golden, candidate)
+        self.assertEqual(report.metrics["action_accuracy"], 1.0)
+        self.assertFalse(report.passed)
+        budget = report.metrics["budget"]
+        self.assertFalse(budget["within_budget"])
+        self.assertEqual(budget["over_budget_turns"], 1)
+        self.assertEqual(budget["over_budget_entries"], 3)
+        rows = {(r["turn_id"], r["dimension"]): r
+                for r in report.over_budget_turns}
+        self.assertEqual(rows[("t2", "tokens")]["excess"], 150)
+        self.assertAlmostEqual(rows[("t2", "tokens")]["ratio"], 1.3)
+        self.assertAlmostEqual(rows[("t2", "cost_usd")]["excess"], 0.12)
+        self.assertEqual(rows[("t2", "latency_ms")]["value"], 2600.0)
+
+    def test_example_total_budgets_also_fail(self):
+        golden = load_trace(ROOT / "examples" / "budget-golden.json")
+        candidate = load_trace(ROOT / "examples" / "budget-candidate.json")
+        report = grade_trace(golden, candidate)
+        self.assertFalse(report.passed)
+        budget = report.metrics["budget"]
+        self.assertTrue(budget["total_over_budget"])
+        dims = budget["dimensions"]
+        self.assertTrue(dims["tokens"]["total_over_budget"])
+        self.assertEqual(dims["tokens"]["total_excess"], 50)
+        self.assertTrue(dims["cost_usd"]["total_over_budget"])
+        self.assertFalse(dims["latency_ms"]["total_over_budget"])
+        self.assertAlmostEqual(budget["efficiency_score"], 0.6800715563506262)
+        clean = load_trace(ROOT / "examples" / "budget-candidate-clean.json")
+        self.assertTrue(grade_trace(golden, clean).passed)
+
+    def test_exact_budget_boundary_passes(self):
+        budgets = {"per_turn": {"tokens": 500},
+                   "total": {"tokens": 1000}}
+        golden = budget_trace([{"tokens": 400}, {"tokens": 400}], budgets)
+        candidate = budget_trace([{"tokens": 500}, {"tokens": 500}])
+        report = grade_trace(golden, candidate)
+        self.assertTrue(report.passed)
+        self.assertTrue(report.metrics["budget"]["within_budget"])
+        self.assertEqual(
+            report.metrics["budget"]["dimensions"]["tokens"]["total_headroom"],
+            0,
+        )
+
+    def test_unmeasured_budgeted_dimension_fails_gate(self):
+        golden = budget_trace(GOLDEN_USAGE, BUDGETS)
+        candidate = budget_trace([
+            {"tokens": 350, "cost_usd": 0.21, "latency_ms": 1000},
+            {},
+        ])
+        report = grade_trace(golden, candidate)
+        self.assertFalse(report.passed)
+        budget = report.metrics["budget"]
+        self.assertFalse(budget["within_budget"])
+        self.assertEqual(budget["unmeasured_budgeted_turns"], 3)
+        self.assertIsNone(budget["efficiency_score"])
+        self.assertEqual(budget["efficiency_dimensions"], [])
+
+    def test_partial_golden_measurement_limits_efficiency_only(self):
+        golden = budget_trace(
+            [{"tokens": 300, "cost_usd": 0.18},
+             {"tokens": 400, "cost_usd": 0.24}],
+            {"total": {"tokens": 1200}},
+        )
+        candidate = budget_trace([
+            {"tokens": 350, "cost_usd": 0.21, "latency_ms": 1000},
+            {"tokens": 450, "cost_usd": 0.27, "latency_ms": 1300},
+        ])
+        report = grade_trace(golden, candidate)
+        self.assertTrue(report.passed)
+        budget = report.metrics["budget"]
+        self.assertEqual(budget["efficiency_dimensions"],
+                         ["tokens", "cost_usd"])
+        self.assertIsNone(budget["dimensions"]["latency_ms"]["efficiency"])
+        self.assertFalse(budget["dimensions"]["latency_ms"]["complete"])
+
+    def test_no_budgets_reports_efficiency_without_gate(self):
+        golden = budget_trace(GOLDEN_USAGE)
+        candidate = budget_trace([
+            {"tokens": 150, "cost_usd": 0.09, "latency_ms": 450},
+            {"tokens": 200, "cost_usd": 0.12, "latency_ms": 600},
+        ])
+        report = grade_trace(golden, candidate)
+        self.assertTrue(report.passed)
+        budget = report.metrics["budget"]
+        self.assertFalse(budget["declared"])
+        self.assertIsNone(budget["within_budget"])
+        self.assertIsNone(budget["total_over_budget"])
+        # Half the golden usage caps at exact, ratio keeps the detail.
+        self.assertEqual(budget["efficiency_score"], 1.0)
+        self.assertEqual(
+            budget["dimensions"]["tokens"]["golden_ratio"], 2.0
+        )
+
+    def test_candidate_budgets_never_count(self):
+        golden = budget_trace(GOLDEN_USAGE)
+        candidate = budget_trace(
+            [{"tokens": 9000, "cost_usd": 9.0, "latency_ms": 9000},
+             {"tokens": 9000, "cost_usd": 9.0, "latency_ms": 9000}],
+            {"per_turn": {"tokens": 1}, "total": {"tokens": 1}},
+        )
+        report = grade_trace(golden, candidate)
+        self.assertTrue(report.passed)
+        self.assertFalse(report.metrics["budget"]["declared"])
+
+    def test_zero_usage_and_zero_budget_edges(self):
+        golden = budget_trace(
+            [{"tokens": 0, "cost_usd": 0.0}],
+            {"per_turn": {"cost_usd": 0.0}},
+        )
+        free = budget_trace([{"tokens": 0, "cost_usd": 0.0}])
+        report = grade_trace(golden, free)
+        self.assertTrue(report.passed)
+        dims = report.metrics["budget"]["dimensions"]
+        self.assertEqual(dims["tokens"]["efficiency"], 1.0)
+        self.assertIsNone(dims["tokens"]["golden_ratio"])
+        paid = budget_trace([{"tokens": 10, "cost_usd": 0.1}])
+        report = grade_trace(golden, paid)
+        self.assertFalse(report.passed)
+        self.assertEqual(
+            report.metrics["budget"]["dimensions"]["tokens"]["efficiency"],
+            0.0,
+        )
+        row = report.over_budget_turns[0]
+        self.assertEqual(row["dimension"], "cost_usd")
+        self.assertIsNone(row["ratio"])
+        self.assertAlmostEqual(row["excess"], 0.1)
+
+    def test_validation_rejects_bad_usage_and_budgets(self):
+        bad_turns = [
+            [{"tokens": -1}], [{"tokens": 1.5}], [{"tokens": True}],
+            [{"cost_usd": -0.1}], [{"latency_ms": float("inf")}],
+            [{"cost_usd": "0.1"}],
+        ]
+        for rows in bad_turns:
+            with self.assertRaises(TraceError):
+                budget_trace(rows)
+        bad_budgets = [
+            {}, {"weekly": {"tokens": 1}}, {"total": {}},
+            {"total": {"calls": 1}}, {"total": {"tokens": 1.5}},
+            {"total": {"tokens": -1}}, {"per_turn": {"cost_usd": True}},
+            [],
+        ]
+        for budgets in bad_budgets:
+            with self.assertRaises(TraceError):
+                budget_trace([{"tokens": 1}], budgets)
+
+    def test_usage_and_budgets_bind_input_hash(self):
+        plain = budget_trace([{}, {}])
+        measured = budget_trace(GOLDEN_USAGE)
+        budgeted = budget_trace(GOLDEN_USAGE, BUDGETS)
+        candidate = budget_trace(GOLDEN_USAGE)
+        self.assertNotEqual(input_hash(plain, candidate),
+                            input_hash(measured, candidate))
+        self.assertNotEqual(input_hash(measured, candidate),
+                            input_hash(budgeted, candidate))
+        self.assertEqual(input_hash(budgeted, candidate),
+                         input_hash(budget_trace(GOLDEN_USAGE, BUDGETS),
+                                    candidate))
+
+    def test_replay_drift_reports_usage_at_low_severity(self):
+        recorded = budget_trace(GOLDEN_USAGE)
+        replayed = budget_trace([
+            {"tokens": 300, "cost_usd": 0.18, "latency_ms": 950},
+            {"tokens": 400, "cost_usd": 0.24},
+        ])
+        report = replay_drift(recorded, replayed)
+        entries = {(e["path"], e["kind"]): e for e in report["entries"]}
+        changed = entries[("turns[t1].latency_ms", "value_changed")]
+        self.assertEqual(changed["severity"], "low")
+        self.assertEqual(changed["recorded"], 900.0)
+        self.assertIn(("turns[t2].latency_ms", "missing"), entries)
+
+    def test_cli_budget_text_json_and_exit_codes(self):
+        import contextlib
+        import io
+
+        from tracegrade.cli import main
+
+        golden = str(ROOT / "examples" / "budget-golden.json")
+        over = str(ROOT / "examples" / "budget-candidate.json")
+        clean = str(ROOT / "examples" / "budget-candidate-clean.json")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(["grade", golden, over])
+        self.assertEqual(code, 1)
+        text = output.getvalue()
+        self.assertIn("budget within False over turns 1 entries 3", text)
+        self.assertIn("efficiency 0.680 worst latency_ms", text)
+        self.assertIn("budget tokens candidate 1250 golden 900", text)
+        self.assertIn("over budget c2 cost_usd 0.42 over 0.3 excess 0.12",
+                      text)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(["grade", golden, clean, "--json"])
+        self.assertEqual(code, 0)
+        payload = json.loads(output.getvalue())
+        self.assertTrue(payload["metrics"]["budget"]["within_budget"])
+        self.assertEqual(payload["over_budget_turns"], [])
+
+
+
 if __name__ == "__main__":
     unittest.main()

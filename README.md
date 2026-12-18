@@ -20,6 +20,7 @@ Final state scoring can hide a wrong action that later gets corrected. Per turn 
 - Capability diagnosis from golden turn tags, with macro accuracy, weakest capability, and earliest evidence turn rates bounded by first k
 - Visible to hidden generalization: retention of the visible gain over a starter score on hidden inputs, with overfit tasks as a hard gate
 - Tool use efficiency: golden and candidate call counts, excess calls, redundant exact repeats beyond the golden count, and capped call efficiency as diagnostics
+- Cost and latency budgets: per turn and total token, cost, and latency budgets declared on the golden trace, over budget turns, and an efficiency score against golden totals as a hard gate
 - Write effects under retry: same key replays count once, new key or unkeyed repeats count as duplicate effects, and key conflicts fail as a hard gate
 - Prerequisite frontier grading for tool discovery: on frontier selection rate, off frontier selections with reasons, frontier coverage of golden tools, recovery after a jump, and exposed tools that were never selected
 - Frontier repeat analysis: per run on frontier rates, frontier clean counts with clean at least once and clean all, and stability of off frontier selections across runs
@@ -38,7 +39,9 @@ PYTHONPATH=src python3 -m tracegrade freshness examples/freshness.json
 PYTHONPATH=src python3 -m tracegrade generalization examples/generalization.json
 PYTHONPATH=src python3 -m tracegrade grade examples/writes-golden.json examples/candidate-replay.json
 PYTHONPATH=src python3 -m tracegrade grade examples/frontier-golden.json examples/frontier-candidate.json
-PYTHONPATH=src python3 -m tracegrade repeat examples/frontier-golden.json examples/frontier-candidate.json examples/frontier-candidate-clean.json examples/frontier-candidate-early.json
+PYTHONPATH=src python3 -m tracegrade grade examples/budget-golden.json examples/budget-candidate.json
+PYTHONPATH=src python3 -m tracegrade grade examples/budget-golden.json examples/budget-candidate-clean.json
+ examples/frontier-candidate.json examples/frontier-candidate-clean.json examples/frontier-candidate-early.json
 PYTHONPATH=src python3 -m tracegrade replay-drift examples/replay-recorded.json examples/replay-replayed.json
 PYTHONPATH=src python3 -m tracegrade flakiness examples/replay-recorded.json examples/replay-run-clean.json examples/replay-replayed.json examples/replay-run-late.json
 PYTHONPATH=src python3 -m unittest discover -s tests -v
@@ -98,7 +101,7 @@ Golden and candidate traces use the same format. Candidate turn ids do not need 
 - Alignment is Needleman-Wunsch. A diagonal step scores 2 times similarity minus 1. An insertion or deletion scores minus 0.6. Traceback ties break insertion first, then deletion, then diagonal, so the earliest identical turns align and a later repeat is the insertion. Repeated identical calls grade deterministically.
 - Penalty absorption applies only to state errors. A later turn is absorbed when its calls match exactly and every wrong state key was already wrong in the previous aligned turn. A new wrong key or a call error starts a new root error.
 - Normalization trims outer whitespace and applies Unicode NFC to strings. Case stays exact, so identifiers and codes do not fold. Booleans never equal numbers. Integer and float values with the same numeric value match. Missing, null, empty string, and empty list stay distinct.
-- A trace passes when action accuracy meets the threshold, final state matches, no false action turn appears on a golden no action turn, and no forbidden call appears. Set the threshold with `--pass-action-accuracy`.
+- A trace passes when action accuracy meets the threshold, final state matches, no false action turn appears on a golden no action turn, no forbidden call appears, and declared write and budget gates hold. Set the threshold with `--pass-action-accuracy`.
 - Every report carries the scoring version, a configuration hash, and an input hash binding the exact golden and candidate traces graded.
 
 ## Capability diagnosis
@@ -121,6 +124,52 @@ Capability scores are diagnostics only. They never change the pass gate, because
 Correct output can still cost too many tool calls. Every grade report counts golden calls and candidate calls, excess calls over golden, and redundant calls. A call is redundant when the same normalized call already appeared at least as many times as it appears in golden, so a repeat the task needs is never counted as waste. A keyed write replay under the same key is excluded because it is one effect. Call efficiency is golden calls over candidate calls, capped at 1, so doing less work never scores above exact.
 
 These metrics are diagnostics only and never change the pass gate. Extra exploration can be valid on a task whose golden trace is one valid path, so efficiency belongs beside accuracy in a report, not inside the gate.
+
+## Cost and latency budgets
+
+Correct calls can still cost too much or run too slow. Declare usage on each turn and budgets on the golden trace:
+
+```json
+{
+  "id": "budget-booking",
+  "budgets": {
+    "per_turn": {"tokens": 500, "cost_usd": 0.3, "latency_ms": 2000},
+    "total": {"tokens": 1200, "cost_usd": 0.7, "latency_ms": 4500}
+  },
+  "turns": [
+    {"id": "t2", "action": true, "tokens": 400, "cost_usd": 0.24, "latency_ms": 1200,
+     "calls": [{"name": "book_slot", "args": {"patient": "Maya Rao", "time": "10:00"}}]}
+  ]
+}
+```
+
+```bash
+PYTHONPATH=src python3 -m tracegrade grade examples/budget-golden.json examples/budget-candidate.json
+```
+
+Verified output, hash line omitted:
+
+```text
+trace budget-booking: FAIL
+action accuracy 3/3 all turn accuracy 1.0
+budget within False over turns 1 entries 3 total over True unmeasured 0 efficiency 0.680 worst latency_ms
+budget tokens candidate 1250 golden 900 per turn 500 total 1200 efficiency 0.720
+budget cost_usd candidate 0.78 golden 0.54 per turn 0.3 total 0.7 efficiency 0.692
+budget latency_ms candidate 4300 golden 2700 per turn 2000.0 total 4500.0 efficiency 0.628
+over budget c2 tokens 650 over 500 excess 150
+over budget c2 cost_usd 0.42 over 0.3 excess 0.12
+over budget c2 latency_ms 2600 over 2000 excess 600
+```
+
+Every call is right and the run still fails. One turn breaks all three per turn budgets, and the token and cost totals break their total budgets while latency stays inside its total.
+
+Rules:
+
+- Only the golden `budgets` declaration counts. A candidate budget declaration cannot raise its own limits. Each scope, `per_turn` and `total`, can declare any subset of `tokens`, `cost_usd`, and `latency_ms`. Usage fields on a turn are optional per dimension, tokens must be a whole number, and negative or non finite values are invalid input with exit code 2.
+- A measured candidate turn strictly above a per turn budget is an over budget entry with turn id, dimension, value, budget, excess, and ratio. A value exactly at the budget passes. A candidate total strictly above a total budget fails with excess, headroom, and budget ratio per dimension.
+- Budgets are a hard gate. A budgeted dimension left unmeasured on any candidate turn also fails, because missing usage cannot verify a limit and must not read as zero. Traces with no golden budgets grade exactly as before, with `within_budget` reported as null.
+- Efficiency per dimension is golden total over candidate total, capped at 1 so using less than golden never scores above exact. The uncapped golden ratio stays in JSON. Efficiency is reported only when both traces measured every turn in that dimension, so a partial sum never poses as a total. The efficiency score is the mean of the reported dimensions, with the worst dimension named. A complete zero candidate total scores 1 and leaves the golden ratio null, since that division is undefined.
+- Declared usage and budgets enter the input hash only when present, so older traces keep their hash. Replay drift reports usage changes at low severity, since latency and cost move between replays without changing the work.
 
 ## Prerequisite frontier grading
 
@@ -455,6 +504,7 @@ Rules:
 - Generalization grades declared scores only. It cannot tell whether hidden inputs stayed hidden, whether visible and hidden scores share a scale, or whether a reference score was measured fairly.
 - The input hash binds canonical parsed traces, not raw file bytes. Formatting only edits keep the same hash, and masked sensitive or key values can change without moving it.
 - Write grading covers declared write calls only, with every argument field treated as semantic payload. Volatile request fields in args will read as different writes. Effects are inferred from declared dedupe behavior, not observed server outcomes or key retention, and a replay bundled into a turn with other calls gets no exemption.
+- Budget grading trusts declared usage. It cannot tell whether token counts share a tokenizer, whether cost covers retries and tool fees, or whether latency is wall time or summed call time, and the efficiency score weights each measured dimension equally. Golden totals are one reference run, not a proven optimum.
 - Frontier grading trusts the declared graph and declared exposure. It grades tool names only, not argument readiness, and a prerequisite counts as met once the tool was selected, whether or not that call succeeded. Exposure that the runtime never recorded cannot be graded. Repeat stability keys off frontier selections by call, reasons, and missing prerequisites only, so the same jump with different arguments reads as one signature, and small run counts make persistent and intermittent labels coarse.
 
 See ARCHITECTURE.md for design notes and ROADMAP.md for follow up work.
