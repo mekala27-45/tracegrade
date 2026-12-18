@@ -6,6 +6,7 @@ from pathlib import Path
 from tracegrade import (
     TraceError,
     grade_evidence,
+    grade_flakiness,
     grade_freshness,
     grade_generalization,
     grade_many,
@@ -1804,6 +1805,275 @@ class ReplayDriftTests(unittest.TestCase):
             bad.write_text("{not json", encoding="utf-8")
             with contextlib.redirect_stderr(io.StringIO()):
                 code = main(["replay-drift", recorded, str(bad)])
+        self.assertEqual(code, 2)
+
+
+class FlakinessTests(unittest.TestCase):
+    def recorded(self):
+        return trace([
+            action("t1", name="search", args={"clinic": "north"}),
+            action("t2", args={"patient": "Maya Rao", "time": "10:00"}),
+            action("t3", name="confirm", args={"channel": "sms"}),
+        ])
+
+    def run_trace(self, t2_time="10:00", t3_channel="sms", extra=False):
+        turns = [
+            action("t1", name="search", args={"clinic": "north"}),
+            action("t2", args={"patient": "Maya Rao", "time": t2_time}),
+            action("t3", name="confirm", args={"channel": t3_channel}),
+        ]
+        if extra:
+            turns.append({"id": "tx", "action": False, "calls": []})
+        return trace(turns)
+
+    def test_stable_core_flaky_and_persistent_turns(self):
+        report = grade_flakiness(self.recorded(), [
+            self.run_trace(t3_channel="email"),
+            self.run_trace(t2_time="11:00", t3_channel="email"),
+            self.run_trace(t3_channel="email"),
+            self.run_trace(t2_time="11:00", t3_channel="email", extra=True),
+        ])
+        self.assertFalse(report["passed"])
+        self.assertTrue(report["flaky"])
+        self.assertEqual(report["stable_core"], ["t1"])
+        self.assertEqual(report["flaky_turns"], ["t2"])
+        self.assertEqual(report["persistent_drift_turns"], ["t3"])
+        rows = {row["turn_id"]: row for row in report["turns"]}
+        self.assertEqual(rows["t1"]["stability"], 1.0)
+        self.assertEqual(rows["t1"]["classification"], "stable_core")
+        self.assertEqual(rows["t2"]["unchanged_runs"], 2)
+        self.assertEqual(rows["t2"]["drifted_runs"], 2)
+        self.assertEqual(rows["t2"]["missing_runs"], 0)
+        self.assertEqual(rows["t2"]["stability"], 0.5)
+        self.assertEqual(rows["t2"]["entries"], 2)
+        self.assertEqual(rows["t2"]["by_kind"]["value_changed"], 2)
+        self.assertEqual(rows["t2"]["max_severity"], "high")
+        self.assertEqual(rows["t3"]["stability"], 0.0)
+        self.assertEqual(rows["t3"]["entries"], 4)
+        metrics = report["metrics"]
+        self.assertEqual(metrics["runs"], 4)
+        self.assertEqual(metrics["clean_runs"], 0)
+        self.assertEqual(metrics["clean_rate"], 0.0)
+        self.assertEqual(metrics["entries_total"], 7)
+        self.assertEqual(metrics["mean_entries_per_run"], 1.75)
+        self.assertEqual(metrics["min_entries_per_run"], 1)
+        self.assertEqual(metrics["max_entries_per_run"], 3)
+        self.assertEqual(metrics["mean_turn_stability"], 0.5)
+        self.assertAlmostEqual(metrics["stable_core_rate"], 1 / 3)
+        self.assertEqual(
+            metrics["by_kind"]["value_changed"],
+            {"entries": 6, "runs_present": 4, "run_prevalence": 1.0,
+             "mean_per_run": 1.5},
+        )
+        self.assertEqual(metrics["by_kind"]["extra"]["entries"], 1)
+        self.assertEqual(metrics["by_kind"]["extra"]["runs_present"], 1)
+        self.assertEqual(metrics["by_kind"]["missing"]["entries"], 0)
+        self.assertEqual(metrics["by_severity"]["high"]["entries"], 6)
+        self.assertEqual(metrics["by_severity"]["medium"]["entries"], 1)
+        self.assertEqual(report["extra_turns"], [{
+            "turn_id": "tx", "runs_present": 1, "run_prevalence": 0.25,
+            "classification": "intermittent_extra",
+        }])
+        signatures = {
+            (row["path"], row["kind"]): row for row in report["signatures"]
+        }
+        t3_signature = signatures[("turns[t3].calls[confirm].args.channel",
+                                   "value_changed")]
+        self.assertEqual(t3_signature["classification"], "persistent")
+        self.assertEqual(t3_signature["runs_present"], 4)
+        self.assertEqual(t3_signature["occurrences"], 4)
+        t2_signature = signatures[("turns[t2].calls[book].args.time",
+                                   "value_changed")]
+        self.assertEqual(t2_signature["classification"], "intermittent")
+        self.assertEqual(t2_signature["run_prevalence"], 0.5)
+        self.assertEqual(signatures[("turns[tx]", "extra")]["classification"],
+                         "single_run")
+        self.assertEqual(metrics["distinct_signatures"], 3)
+        self.assertEqual(metrics["persistent_signatures"], 1)
+        self.assertEqual(metrics["intermittent_signatures"], 1)
+        self.assertEqual(metrics["single_run_signatures"], 1)
+        self.assertEqual(report["signatures"][0]["runs_present"], 4)
+        self.assertEqual(len(report["per_run"]), 4)
+        self.assertEqual(len(report["reports"]), 4)
+        self.assertEqual(len(report["input_hashes"]), 4)
+        self.assertTrue(all(len(item) == 64 for item in report["input_hashes"]))
+
+    def test_all_clean_runs_pass_and_are_not_flaky(self):
+        report = grade_flakiness(
+            self.recorded(), [self.run_trace(), self.run_trace(), self.run_trace()]
+        )
+        self.assertTrue(report["passed"])
+        self.assertFalse(report["flaky"])
+        self.assertEqual(report["stable_core"], ["t1", "t2", "t3"])
+        self.assertEqual(report["flaky_turns"], [])
+        self.assertEqual(report["signatures"], [])
+        self.assertEqual(report["extra_turns"], [])
+        metrics = report["metrics"]
+        self.assertEqual(metrics["clean_rate"], 1.0)
+        self.assertTrue(metrics["clean_all_observed"])
+        self.assertEqual(metrics["entries_total"], 0)
+        self.assertEqual(metrics["mean_turn_stability"], 1.0)
+        self.assertEqual(metrics["mean_pairwise_jaccard"], 1.0)
+        self.assertEqual(metrics["by_kind"]["missing"]["entries"], 0)
+
+    def test_identical_drift_every_run_is_systematic_not_flaky(self):
+        drifted = self.run_trace(t2_time="11:00")
+        report = grade_flakiness(self.recorded(), [drifted, drifted, drifted])
+        self.assertFalse(report["passed"])
+        self.assertFalse(report["flaky"])
+        self.assertEqual(report["flaky_turns"], [])
+        self.assertEqual(report["persistent_drift_turns"], ["t2"])
+        self.assertEqual(report["metrics"]["persistent_signatures"], 1)
+        self.assertEqual(report["metrics"]["mean_pairwise_jaccard"], 1.0)
+        relaxed = grade_flakiness(
+            self.recorded(), [drifted, drifted], min_clean_rate=0.0
+        )
+        self.assertTrue(relaxed["passed"])
+
+    def test_new_value_every_run_is_one_persistent_signature(self):
+        report = grade_flakiness(self.recorded(), [
+            self.run_trace(t2_time="11:00"),
+            self.run_trace(t2_time="12:00"),
+            self.run_trace(t2_time="13:00"),
+        ])
+        self.assertFalse(report["flaky"])
+        self.assertEqual(len(report["signatures"]), 1)
+        self.assertEqual(report["signatures"][0]["classification"], "persistent")
+        self.assertEqual(report["signatures"][0]["occurrences"], 3)
+
+    def test_clean_rate_gate_and_missing_turn_stability(self):
+        recorded = trace([action("t1"), action("t2", name="confirm")])
+        full = trace([action("t1"), action("t2", name="confirm")])
+        dropped = trace([action("t1")])
+        report = grade_flakiness(recorded, [full, full, dropped])
+        self.assertFalse(report["passed"])
+        self.assertTrue(report["flaky"])
+        self.assertAlmostEqual(report["metrics"]["clean_rate"], 2 / 3)
+        rows = {row["turn_id"]: row for row in report["turns"]}
+        self.assertEqual(rows["t2"]["classification"], "flaky")
+        self.assertEqual(rows["t2"]["missing_runs"], 1)
+        self.assertEqual(rows["t2"]["present_runs"], 2)
+        self.assertEqual(rows["t2"]["drifted_runs"], 0)
+        self.assertEqual(rows["t2"]["by_kind"]["missing"], 1)
+        relaxed = grade_flakiness(recorded, [full, full, dropped],
+                                   min_clean_rate=0.5)
+        self.assertTrue(relaxed["passed"])
+        always_dropped = grade_flakiness(recorded, [dropped, dropped])
+        rows = {row["turn_id"]: row for row in always_dropped["turns"]}
+        self.assertEqual(rows["t2"]["classification"], "persistent_drift")
+        self.assertEqual(rows["t2"]["missing_runs"], 2)
+
+    def test_declaration_drift_is_non_turn_but_still_flaky(self):
+        recorded = trace([action("t1")], forbidden=["cancel"])
+        clean = trace([action("t1")], forbidden=["cancel"])
+        changed = trace([action("t1")], forbidden=["cancel", "refund"])
+        report = grade_flakiness(recorded, [clean, changed, clean])
+        self.assertEqual(report["stable_core"], ["t1"])
+        self.assertTrue(report["flaky"])
+        self.assertEqual(report["metrics"]["non_turn_entries"], 1)
+        self.assertEqual(report["metrics"]["non_turn_runs_present"], 1)
+        self.assertEqual(report["signatures"][0]["path"], "forbidden_calls")
+        self.assertEqual(report["signatures"][0]["classification"], "single_run")
+
+    def test_extra_turn_ordering_and_determinism(self):
+        recorded = trace([action("t1")])
+        base = [action("t1")]
+        runs = [
+            trace(base + [{"id": "tb", "action": False, "calls": []},
+                          {"id": "ta", "action": False, "calls": []}]),
+            trace(base + [{"id": "ta", "action": False, "calls": []}]),
+            trace(base + [{"id": "ta", "action": False, "calls": []}]),
+        ]
+        report = grade_flakiness(recorded, runs)
+        self.assertEqual(
+            [(row["turn_id"], row["runs_present"], row["classification"])
+             for row in report["extra_turns"]],
+            [("ta", 3, "persistent_extra"), ("tb", 1, "intermittent_extra")],
+        )
+        again = grade_flakiness(recorded, runs)
+        self.assertEqual(
+            json.dumps(report, sort_keys=True),
+            json.dumps(again, sort_keys=True),
+        )
+
+    def test_sensitive_values_stay_masked_in_embedded_reports(self):
+        recorded = trace([action("t1", args={"api_key": "recorded-secret"})])
+        rotated = trace([action("t1", args={"api_key": "replayed-secret"})])
+        report = grade_flakiness(recorded, [recorded, rotated])
+        rendered = json.dumps(report)
+        self.assertNotIn("recorded-secret", rendered)
+        self.assertNotIn("replayed-secret", rendered)
+        self.assertEqual(report["flaky_turns"], ["t1"])
+
+    def test_empty_recorded_trace_has_no_turn_stability(self):
+        recorded = trace([])
+        report = grade_flakiness(recorded, [trace([]), trace([])])
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["turns"], [])
+        self.assertIsNone(report["metrics"]["mean_turn_stability"])
+        self.assertIsNone(report["metrics"]["stable_core_rate"])
+
+    def test_validation_requires_two_runs_and_a_rate(self):
+        recorded = self.recorded()
+        with self.assertRaises(TraceError):
+            grade_flakiness(recorded, [])
+        with self.assertRaises(TraceError):
+            grade_flakiness(recorded, [self.run_trace()])
+        for bad in (-0.1, 1.1, float("nan"), float("inf"), True, "1"):
+            with self.assertRaises(TraceError):
+                grade_flakiness(
+                    recorded, [self.run_trace(), self.run_trace()],
+                    min_clean_rate=bad,
+                )
+
+    def test_cli_flakiness_text_json_and_exit_codes(self):
+        import contextlib
+        import io
+
+        from tracegrade.cli import main
+
+        recorded = str(ROOT / "examples" / "replay-recorded.json")
+        clean = str(ROOT / "examples" / "replay-run-clean.json")
+        replayed = str(ROOT / "examples" / "replay-replayed.json")
+        late = str(ROOT / "examples" / "replay-run-late.json")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(["flakiness", recorded, clean, replayed, late])
+        self.assertEqual(code, 1)
+        text = output.getvalue()
+        self.assertIn("trace replay-booking: FAIL", text)
+        self.assertIn("runs 3 clean 1 drifted 2 clean rate 0.333", text)
+        self.assertIn("flaky True", text)
+        self.assertIn("kind missing 0 in 0/3 runs extra 1 in 1/3 runs", text)
+        self.assertIn("stable core turns: t1", text)
+        self.assertIn("flaky turn t2: unchanged 1/3 stability 0.333", text)
+        self.assertIn(
+            "signature intermittent high value_changed "
+            "turns[t2].calls[book_slot].args.time: in 2/3 runs",
+            text,
+        )
+        self.assertNotIn("recorded-example-key", text)
+        self.assertNotIn("replayed-example-key", text)
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(["flakiness", recorded, clean, replayed, late, "--json"])
+        self.assertEqual(code, 1)
+        payload = json.loads(output.getvalue())
+        self.assertEqual(payload["metrics"]["clean_runs"], 1)
+        self.assertEqual(payload["stable_core"], ["t1"])
+        self.assertEqual(payload["flaky_turns"], ["t2"])
+        self.assertTrue(payload["flaky"])
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            code = main(["flakiness", recorded, clean, replayed, late,
+                         "--min-clean-rate", "0.3"])
+        self.assertEqual(code, 0)
+        self.assertIn("trace replay-booking: PASS", output.getvalue())
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            code = main(["flakiness", recorded, clean])
         self.assertEqual(code, 2)
 
 

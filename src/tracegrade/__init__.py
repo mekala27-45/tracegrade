@@ -7,6 +7,7 @@ from .core import (
     GradeReport,
     TraceError,
     grade_evidence,
+    grade_flakiness,
     grade_freshness,
     grade_generalization,
     grade_many,
@@ -28,6 +29,7 @@ __all__ = [
     "GradeReport",
     "TraceError",
     "grade_evidence",
+    "grade_flakiness",
     "grade_freshness",
     "grade_generalization",
     "grade_many",
@@ -41,4 +43,4 @@ __all__ = [
     "parse_generalization",
     "replay_drift",
 ]
-__version__ = "0.10.0"
+__version__ = "0.11.0"
