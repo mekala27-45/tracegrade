@@ -600,3 +600,13 @@ appear in the report.
 
 Limits: repeat identity is exact. A loop that perturbs one argument
 each turn reads as search.
+
+## Tool latency
+
+Turn count says how long a trace ran in steps. Latency says where
+the wall clock went: median and tail duration by tool, total time,
+and the slowest tool first. Calls without a duration count apart,
+never as zero.
+
+Limits: durations are as recorded. Queue time inside a tool call
+reads as tool latency.
