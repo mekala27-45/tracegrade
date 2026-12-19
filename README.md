@@ -619,3 +619,12 @@ into pass rates, name flaky cases, and separate always failing
 cases as real signal.
 
 Limits: a case run once cannot be flaky here, only unknown.
+
+## Turn distribution
+
+Mean turns hides the tail. Turn distribution reports median and tail
+turn counts, share past a turn budget, and longest traces, so a
+looping minority stops averaging away.
+
+Limits: turns are counted as recorded. A truncated trace reads as
+exactly the budget.

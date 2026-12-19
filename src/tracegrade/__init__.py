@@ -38,6 +38,7 @@ from .security_battery import (
 )
 from .state_churn import KeyChurn, StateChurnReport, state_churn_report
 from .tool_latency import ToolLatency, ToolLatencyReport, tool_latency_report
+from .turn_distribution import TurnDistributionReport, turn_distribution_report
 
 __all__ = [
     "CallGraphReport",
@@ -61,6 +62,7 @@ __all__ = [
     "ToolLatency",
     "ToolLatencyReport",
     "TraceError",
+    "TurnDistributionReport",
     "call_graph_report",
     "error_taxonomy_report",
     "flaky_case_report",
@@ -83,6 +85,7 @@ __all__ = [
     "replay_drift",
     "retry_pattern_report",
     "tool_latency_report",
+    "turn_distribution_report",
     "state_churn_report",
 ]
 __version__ = "0.11.0"
