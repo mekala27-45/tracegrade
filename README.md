@@ -610,3 +610,12 @@ never as zero.
 
 Limits: durations are as recorded. Queue time inside a tool call
 reads as tool latency.
+
+## Flaky cases
+
+A case that flips between runs with the same trace poisons every
+regression gate built on top. Flaky cases fold repeated outcomes
+into pass rates, name flaky cases, and separate always failing
+cases as real signal.
+
+Limits: a case run once cannot be flaky here, only unknown.
