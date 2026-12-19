@@ -24,6 +24,7 @@ from .core import (
     replay_drift,
 )
 from .error_taxonomy import ErrorTaxonomyReport, error_taxonomy_report
+from .retry_patterns import RetryPatternReport, retry_pattern_report
 from .security_battery import (
     SECURITY_BATTERY_V1,
     ScenarioResult,
@@ -46,6 +47,7 @@ __all__ = [
     "GradeReport",
     "KeyChurn",
     "MetricDelta",
+    "RetryPatternReport",
     "SECURITY_BATTERY_V1",
     "ScenarioResult",
     "SecurityBattery",
@@ -73,6 +75,7 @@ __all__ = [
     "parse_generalization",
     "parse_security_battery",
     "replay_drift",
+    "retry_pattern_report",
     "state_churn_report",
 ]
 __version__ = "0.11.0"

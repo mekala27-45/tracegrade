@@ -590,3 +590,13 @@ unspecified instead of vanishing.
 
 Limits: reasons are only as consistent as the graders emitting them.
 Two names for one failure split its count.
+
+## Retry patterns
+
+Retries are where agent cost hides. The same tool called three times
+with the same arguments is a loop. Retry patterns count exact repeat
+calls by tool and name loop heavy traces. Argument values never
+appear in the report.
+
+Limits: repeat identity is exact. A loop that perturbs one argument
+each turn reads as search.
