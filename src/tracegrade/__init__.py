@@ -36,6 +36,7 @@ from .security_battery import (
     parse_security_battery,
 )
 from .state_churn import KeyChurn, StateChurnReport, state_churn_report
+from .tool_latency import ToolLatency, ToolLatencyReport, tool_latency_report
 
 __all__ = [
     "CallGraphReport",
@@ -55,6 +56,8 @@ __all__ = [
     "SecurityBatteryReport",
     "SecurityScenario",
     "StateChurnReport",
+    "ToolLatency",
+    "ToolLatencyReport",
     "TraceError",
     "call_graph_report",
     "error_taxonomy_report",
@@ -76,6 +79,7 @@ __all__ = [
     "parse_security_battery",
     "replay_drift",
     "retry_pattern_report",
+    "tool_latency_report",
     "state_churn_report",
 ]
 __version__ = "0.11.0"
