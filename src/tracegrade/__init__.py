@@ -24,6 +24,7 @@ from .core import (
     replay_drift,
 )
 from .error_taxonomy import ErrorTaxonomyReport, error_taxonomy_report
+from .flaky_cases import FlakyCaseReport, flaky_case_report
 from .retry_patterns import RetryPatternReport, retry_pattern_report
 from .security_battery import (
     SECURITY_BATTERY_V1,
@@ -43,6 +44,7 @@ __all__ = [
     "CohortGateReport",
     "ErrorTaxonomyReport",
     "EvidenceClaim",
+    "FlakyCaseReport",
     "FreshnessCase",
     "GeneralizationCase",
     "GradeReport",
@@ -61,6 +63,7 @@ __all__ = [
     "TraceError",
     "call_graph_report",
     "error_taxonomy_report",
+    "flaky_case_report",
     "cohort_regression_gate",
     "grade_evidence",
     "grade_flakiness",
