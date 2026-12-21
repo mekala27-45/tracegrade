@@ -636,3 +636,12 @@ live. Argument size folds canonical argument bytes by tool and names
 calls past a size budget. Values never appear in the report.
 
 Limits: sizes are canonical JSON bytes, not tokenizer counts.
+
+## Outcome mix
+
+Pass rate compresses every ending into two buckets. Outcome mix
+keeps completed, failed, timed out, truncated, and abandoned apart,
+with unknown states named instead of folded into failure.
+
+Limits: states are read as recorded. A harness that labels timeouts
+as failures hides them here too.

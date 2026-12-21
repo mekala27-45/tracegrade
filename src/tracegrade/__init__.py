@@ -26,6 +26,7 @@ from .core import (
 )
 from .error_taxonomy import ErrorTaxonomyReport, error_taxonomy_report
 from .flaky_cases import FlakyCaseReport, flaky_case_report
+from .outcome_mix import OutcomeMixReport, outcome_mix_report
 from .retry_patterns import RetryPatternReport, retry_pattern_report
 from .security_battery import (
     SECURITY_BATTERY_V1,
@@ -53,6 +54,7 @@ __all__ = [
     "GradeReport",
     "KeyChurn",
     "MetricDelta",
+    "OutcomeMixReport",
     "RetryPatternReport",
     "SECURITY_BATTERY_V1",
     "ScenarioResult",
@@ -77,6 +79,7 @@ __all__ = [
     "grade_many",
     "grade_security_battery",
     "grade_trace",
+    "outcome_mix_report",
     "input_hash",
     "load_evidence_claims",
     "load_freshness",
