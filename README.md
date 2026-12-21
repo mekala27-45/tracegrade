@@ -628,3 +628,11 @@ looping minority stops averaging away.
 
 Limits: turns are counted as recorded. A truncated trace reads as
 exactly the budget.
+
+## Argument size
+
+Oversized arguments are where context budgets and truncation bugs
+live. Argument size folds canonical argument bytes by tool and names
+calls past a size budget. Values never appear in the report.
+
+Limits: sizes are canonical JSON bytes, not tokenizer counts.

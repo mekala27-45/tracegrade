@@ -1,5 +1,6 @@
 """Deterministic grading for fixed tool call traces."""
 
+from .argument_size import ArgumentSizeReport, argument_size_report
 from .call_graph import CallGraphReport, call_graph_report
 from .cohort_gate import CohortGateReport, MetricDelta, cohort_regression_gate
 from .core import (
@@ -41,6 +42,7 @@ from .tool_latency import ToolLatency, ToolLatencyReport, tool_latency_report
 from .turn_distribution import TurnDistributionReport, turn_distribution_report
 
 __all__ = [
+    "ArgumentSizeReport",
     "CallGraphReport",
     "CohortGateReport",
     "ErrorTaxonomyReport",
@@ -63,6 +65,7 @@ __all__ = [
     "ToolLatencyReport",
     "TraceError",
     "TurnDistributionReport",
+    "argument_size_report",
     "call_graph_report",
     "error_taxonomy_report",
     "flaky_case_report",
