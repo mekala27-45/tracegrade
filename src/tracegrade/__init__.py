@@ -39,6 +39,7 @@ from .security_battery import (
     parse_security_battery,
 )
 from .state_churn import KeyChurn, StateChurnReport, state_churn_report
+from .tool_coverage import ToolCoverageReport, tool_coverage_report
 from .tool_latency import ToolLatency, ToolLatencyReport, tool_latency_report
 from .turn_distribution import TurnDistributionReport, turn_distribution_report
 
@@ -93,5 +94,7 @@ __all__ = [
     "tool_latency_report",
     "turn_distribution_report",
     "state_churn_report",
+    "ToolCoverageReport",
+    "tool_coverage_report",
 ]
 __version__ = "0.11.0"

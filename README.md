@@ -645,3 +645,12 @@ with unknown states named instead of folded into failure.
 
 Limits: states are read as recorded. A harness that labels timeouts
 as failures hides them here too.
+
+## Tool coverage
+
+A tool never called in traces is dead catalog weight or a capability
+the planner cannot find. Tool coverage names uncalled catalog tools
+and calls outside the catalog.
+
+Limits: names compare as supplied. A renamed tool reads as uncalled
+plus unknown.
